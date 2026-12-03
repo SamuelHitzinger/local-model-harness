@@ -1,0 +1,83 @@
+# Local Model Harness configuration.
+# Looked up at: --config, $LMH_CONFIG, ./lmh.toml, ~/.config/lmh/config.toml
+
+[harness]
+default_model = "apertus-8b"
+workspace = "~/.local/share/lmh/workspace"   # files/python tools operate here
+data_dir = "~/.local/share/lmh"              # memory, chat history
+max_steps = 12                               # model calls per user turn
+parallel_tools = true
+# system_prompt = "..."                      # replaces the built-in agent prompt
+log_level = "WARNING"
+
+# ---------------------------------------------------------------------------
+# Providers: any OpenAI-compatible endpoint. Models they list are discovered
+# automatically and get a preset by name (qwen3, apertus, gpt-oss, ...).
+# ---------------------------------------------------------------------------
+[providers.pc]
+base_url = "http://samuel-pc:8600/v1"        # lmh-runner on the GPU box
+api_key_env = "LMH_RUNNER_API_KEY"           # or: api_key = "..."
+timeout = 900
+
+# [providers.ollama]
+# base_url = "http://samuel-pc:11434/v1"
+#
+# [providers.openrouter]                     # hosted models work too
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# discover = false
+
+# ---------------------------------------------------------------------------
+# Model profiles (optional: override discovered defaults / add aliases).
+# Every field of lmh.models.profile.ModelProfile can be set here.
+# ---------------------------------------------------------------------------
+[models."apertus-8b"]
+provider = "pc"
+model = "apertus-8b"          # id on the provider
+# preset = "apertus"          # auto-detected from the name
+tool_mode = "template"        # auto | native | prompted | template | off
+context_window = 32768
+# thinking = true             # hybrid-reasoning models (Qwen3 etc.)
+# reasoning_effort = "high"   # gpt-oss
+# keep_reasoning = "current_turn"   # none | current_turn | all
+# sampling = { temperature = 0.7, top_p = 0.9 }
+# extra_body = { }            # merged into every request
+
+# ---------------------------------------------------------------------------
+# Tools
+# ---------------------------------------------------------------------------
+[tools]
+# Omit `enabled` for the defaults. Opt-in extras: write_file, edit_file, shell.
+enabled = [
+  "web_search", "fetch_url", "python", "calculator", "current_datetime",
+  "read_file", "list_files", "write_file", "edit_file", "remember", "recall",
+]
+max_output_chars = 16000
+
+[tools.web_search]
+backend = "searxng"                # auto | searxng | ddgs | brave
+url = "http://localhost:8888"      # deploy/searxng/docker-compose.yml
+
+[tools.python]
+runtime = "docker"                 # docker (sandboxed, no network) | local | auto
+image = "python:3.13-slim"
+timeout = 60
+
+# ---------------------------------------------------------------------------
+# MCP servers: their tools are added as <server>__<tool>.
+# ---------------------------------------------------------------------------
+# [mcp.servers.filesystem]
+# command = "npx"
+# args = ["-y", "@modelcontextprotocol/server-filesystem", "/home/me/docs"]
+#
+# [mcp.servers.remote]
+# url = "http://localhost:9000/mcp"
+
+# ---------------------------------------------------------------------------
+# HTTP API (`lmh serve`): OpenAI-compatible, usable from Open WebUI etc.
+# ---------------------------------------------------------------------------
+[server]
+host = "0.0.0.0"
+port = 8700
+api_key_env = "LMH_API_KEY"        # unset = no auth (fine on a private tailnet)
+auto_approve = false               # allow shell / local python via the API

@@ -1,0 +1,12 @@
+# Minimal SearXNG config for the harness's web_search tool (JSON API enabled).
+use_default_settings: true
+server:
+  # Overridden by the SEARXNG_SECRET environment variable.
+  secret_key: "change-me"
+  limiter: false
+  image_proxy: false
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json

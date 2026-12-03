@@ -1,0 +1,17 @@
+# systemd --user unit for the harness API.
+#   cp deploy/systemd/lmh-serve.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now lmh-serve
+#   loginctl enable-linger $USER   # keep running without an active login
+[Unit]
+Description=Local Model Harness API (OpenAI-compatible agent endpoint)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/.t3/projects/local-model-harness
+ExecStart=%h/.local/bin/uv run --package lmh lmh serve
+Restart=on-failure
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

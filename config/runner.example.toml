@@ -1,0 +1,49 @@
+# lmh-runner configuration (copy to runner.toml at the repo root on the GPU box).
+# Quote model names that contain dots: [models."qwen3-0.6b"].
+# Every *.gguf under models_dirs is served automatically (name = lowercased file
+# stem); add a [models.<name>] table to tune one or to give it a friendly name.
+
+[runner]
+host = "0.0.0.0"            # bind all interfaces; reach it over Tailscale
+port = 8600
+# api_key = "..."           # or set the LMH_RUNNER_API_KEY environment variable
+llama_server = "C:/Users/samue/apertus-5080-control/bin/llama-server.exe"
+models_dirs = ["C:/Users/samue/apertus-5080-control", "C:/Users/samue/models"]
+logs_dir = "logs"
+default_model = "apertus-8b"
+max_loaded = 1              # models kept in VRAM at once (LRU eviction)
+idle_unload_s = 0           # unload after N idle seconds (0 = never)
+default_args = ["--jinja", "-fa", "on"]
+
+[models."apertus-8b"]
+path = "C:/Users/samue/apertus-5080-control/apertus-v1.5-8b-text-q4_k_m.gguf"
+ctx = 32768
+ngl = 999
+aliases = ["apertus"]
+# --special keeps Apertus' reasoning/tool markers in the output; the harness's
+# apertus preset ("template" tool strategy) parses them.
+args = ["-sp"]
+
+[models."apertus-70b"]
+# Partial offload + speculative decoding with the 8B draft. ~2.3-3 tok/s on an
+# RTX 5080, uses ~15.8 of 16.3 GB VRAM. Flags from the apertus-local project.
+path = "C:/Users/samue/apertus-5080-control/apertus-70b-Q4_K_M.gguf"
+draft = "C:/Users/samue/apertus-5080-control/draft-v15-8b.gguf"
+ctx = 4096
+ngl = 18
+args = [
+  "-b", "128", "-ub", "64",
+  "-ctk", "q8_0", "-ctv", "q8_0",
+  "--reasoning", "off", "--no-warmup",
+  "--sleep-idle-seconds", "600",
+  "-t", "8", "-tb", "16",
+  "--override-kv", "tokenizer.ggml.eos_token_id=int:68",
+  "--spec-type", "ngram-simple,draft-simple",
+  "--spec-ngram-simple-size-n", "5", "--spec-ngram-simple-size-m", "48",
+  "--spec-draft-n-max", "6", "--spec-draft-n-min", "1",
+]
+
+# Let llama-server download from Hugging Face on first load:
+# [models."qwen3-8b"]
+# hf_repo = "Qwen/Qwen3-8B-GGUF:Q4_K_M"
+# ctx = 32768
