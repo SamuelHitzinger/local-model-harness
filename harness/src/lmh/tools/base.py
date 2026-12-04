@@ -25,6 +25,10 @@ class ToolContext:
     settings: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Asked before running tools marked ``requires_approval``. None = deny.
     approve: ApprovalFn | None = None
+    # Shared harness services (e.g. "ranker" for retrieval), set by the Harness.
+    services: dict[str, Any] = field(default_factory=dict)
+    # Scratch state for the current agent run (e.g. the plan); reset per run.
+    run_state: dict[str, Any] = field(default_factory=dict)
 
     def config(self, tool_name: str) -> dict[str, Any]:
         return self.settings.get(tool_name, {})
@@ -46,6 +50,9 @@ class Tool(ABC):
     parameters: dict[str, Any]
     requires_approval: bool = False
     timeout: float = 120.0
+    # Same arguments -> same result and no side effects (within one turn). The agent
+    # answers a repeated identical call from the earlier result instead of re-running it.
+    pure: bool = False
 
     def spec(self) -> ToolSpec:
         return ToolSpec(name=self.name, description=self.description, parameters=self.parameters)
@@ -69,18 +76,16 @@ class FunctionTool(Tool):
         description: str | None = None,
         requires_approval: bool = False,
         timeout: float = 120.0,
+        pure: bool = False,
     ) -> None:
         self.fn = fn
+        self.pure = pure
         self.name = name or fn.__name__
         self.description = (description or inspect.getdoc(fn) or self.name).strip()
         self.requires_approval = requires_approval
         self.timeout = timeout
         self._wants_ctx, self._model = _signature_model(fn, self.name)
-        schema = self._model.model_json_schema()
-        schema.pop("title", None)
-        for prop in schema.get("properties", {}).values():
-            prop.pop("title", None)
-        self.parameters = schema
+        self.parameters = clean_schema(self._model.model_json_schema())
 
     def validate(self, args: dict[str, Any]) -> dict[str, Any]:
         try:
@@ -109,6 +114,7 @@ def tool(
     description: str | None = None,
     requires_approval: bool = False,
     timeout: float = 120.0,
+    pure: bool = False,
 ) -> Any:
     """Decorator turning a typed function into a :class:`FunctionTool`."""
 
@@ -119,9 +125,30 @@ def tool(
             description=description,
             requires_approval=requires_approval,
             timeout=timeout,
+            pure=pure,
         )
 
     return wrap(fn) if fn is not None else wrap
+
+
+def clean_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Inline ``$ref``s and drop pydantic ``title``s: chat templates (and small models)
+    handle flat, self-contained schemas much better."""
+    defs = schema.get("$defs", {})
+
+    def walk(node: Any, depth: int = 0) -> Any:
+        if isinstance(node, list):
+            return [walk(x, depth) for x in node]
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node and depth < 8:
+            target = defs.get(node["$ref"].split("/")[-1])
+            if target is not None:
+                merged = {**target, **{k: v for k, v in node.items() if k != "$ref"}}
+                return walk(merged, depth + 1)
+        return {k: walk(v, depth) for k, v in node.items() if k not in ("title", "$defs")}
+
+    return walk(schema)
 
 
 def _signature_model(fn: Callable[..., Any], name: str) -> tuple[bool, type[BaseModel]]:

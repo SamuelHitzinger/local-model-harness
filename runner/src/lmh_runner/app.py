@@ -2,7 +2,7 @@
 
 OpenAI-compatible (proxied to llama-server, model chosen by the ``model`` field):
     GET  /v1/models
-    POST /v1/chat/completions, /v1/completions, /v1/embeddings
+    POST /v1/chat/completions, /v1/completions, /v1/embeddings, /v1/rerank
 Management:
     GET  /health                       (no auth)
     GET  /runner/status                GPU + loaded models
@@ -34,10 +34,26 @@ from pydantic import BaseModel
 from lmh_runner import __version__
 from lmh_runner.backend import BackendError
 from lmh_runner.config import RunnerConfig
-from lmh_runner.gpu import gpu_stats
+from lmh_runner.gpu import GPUQueryError, gpu_stats
 from lmh_runner.manager import ModelManager
 
 log = logging.getLogger("lmh_runner")
+
+
+async def _gpus() -> list[dict[str, Any]]:
+    try:
+        return await gpu_stats()
+    except GPUQueryError as e:
+        return [{"name": f"GPU not responding: {e}", "memory_used_mib": 0,
+                 "memory_total_mib": 0, "utilization_pct": 0, "temperature_c": 0}]  # fmt: skip
+
+
+class PullRequest(BaseModel):
+    # Module level: FastAPI cannot resolve body models defined inside a function
+    # when annotations are postponed (from __future__ import annotations).
+    repo: str
+    filename: str
+    name: str | None = None
 
 
 def create_app(config: RunnerConfig) -> FastAPI:
@@ -93,6 +109,7 @@ def create_app(config: RunnerConfig) -> FastAPI:
                     "created": 0,
                     "loaded": name in manager.backends,
                     "context_length": spec.ctx,
+                    "kind": spec.kind,
                 }
                 for name, spec in config.models.items()
                 if not spec.hidden
@@ -118,7 +135,11 @@ def create_app(config: RunnerConfig) -> FastAPI:
                 await ctx.__aexit__(None, None, None)
 
         req = http.build_request("POST", f"{be.url}{path}", json=body)
-        upstream = await http.send(req, stream=True)
+        try:
+            upstream = await http.send(req, stream=True)
+        except BaseException:
+            await ctx.__aexit__(None, None, None)  # don't leak the in-flight count
+            raise
 
         async def relay() -> AsyncIterator[bytes]:
             try:
@@ -147,6 +168,11 @@ def create_app(config: RunnerConfig) -> FastAPI:
     async def embeddings(request: Request) -> Response:
         return await proxy("/v1/embeddings", request)
 
+    @app.post("/v1/rerank", dependencies=[Depends(auth)])
+    @app.post("/v1/reranking", dependencies=[Depends(auth)])
+    async def rerank(request: Request) -> Response:
+        return await proxy("/v1/rerank", request)
+
     # -- management --------------------------------------------------------
 
     @app.get("/runner/status", dependencies=[Depends(auth)])
@@ -154,7 +180,7 @@ def create_app(config: RunnerConfig) -> FastAPI:
         now = time.time()
         return {
             "version": __version__,
-            "gpus": await gpu_stats(),
+            "gpus": await _gpus(),
             "max_loaded": config.runner.max_loaded,
             "loaded": [
                 {
@@ -233,11 +259,6 @@ def create_app(config: RunnerConfig) -> FastAPI:
                 raise HTTPException(503, f"updated, but reload failed: {e}") from e
             reloaded = True
         return {"model": new.model_dump(mode="json"), "reloaded": reloaded}
-
-    class PullRequest(BaseModel):
-        repo: str
-        filename: str
-        name: str | None = None
 
     @app.post("/runner/pull", dependencies=[Depends(auth)])
     async def pull(req: PullRequest) -> dict[str, Any]:

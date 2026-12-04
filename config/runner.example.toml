@@ -7,28 +7,33 @@
 host = "0.0.0.0"            # bind all interfaces; reach it over Tailscale
 port = 8600
 # api_key = "..."           # or set the LMH_RUNNER_API_KEY environment variable
-llama_server = "C:/Users/samue/apertus-5080-control/bin/llama-server.exe"
-models_dirs = ["C:/Users/samue/apertus-5080-control", "C:/Users/samue/models"]
+llama_server = "C:/llama.cpp/llama-server.exe"
+models_dirs = ["C:/models", "D:/models"]
 logs_dir = "logs"
 default_model = "apertus-8b"
 max_loaded = 1              # models kept in VRAM at once (LRU eviction)
 idle_unload_s = 0           # unload after N idle seconds (0 = never)
 default_args = ["--jinja", "-fa", "on"]
+vram_check = true           # refuse loads that don't fit the free VRAM
+evict_wait_s = 1800         # wait this long for a busy model before refusing a swap
 
 [models."apertus-8b"]
-path = "C:/Users/samue/apertus-5080-control/apertus-v1.5-8b-text-q4_k_m.gguf"
+path = "C:/models/apertus-v1.5-8b-text-q4_k_m.gguf"
 ctx = 32768
 ngl = 999
 aliases = ["apertus"]
 # --special keeps Apertus' reasoning/tool markers in the output; the harness's
 # apertus preset ("template" tool strategy) parses them.
-args = ["-sp"]
+# ngram-mod: draftless speculative decoding, ~2x faster when the model quotes its
+# context (tool results), no cost otherwise; output is unchanged.
+# On a machine with little RAM also cap the host prompt cache: "--cache-ram", "1024".
+args = ["-sp", "--spec-type", "ngram-mod"]
 
 [models."apertus-70b"]
 # Partial offload + speculative decoding with the 8B draft. ~2.3-3 tok/s on an
 # RTX 5080, uses ~15.8 of 16.3 GB VRAM. Flags from the apertus-local project.
-path = "C:/Users/samue/apertus-5080-control/apertus-70b-Q4_K_M.gguf"
-draft = "C:/Users/samue/apertus-5080-control/draft-v15-8b.gguf"
+path = "C:/models/apertus-70b-Q4_K_M.gguf"
+draft = "C:/models/draft-v15-8b.gguf"
 ctx = 4096
 ngl = 18
 args = [
@@ -42,6 +47,18 @@ args = [
   "--spec-ngram-simple-size-n", "5", "--spec-ngram-simple-size-m", "48",
   "--spec-draft-n-max", "6", "--spec-draft-n-min", "1",
 ]
+
+[models."bge-reranker-v2-m3-q8_0"]
+# Reranker for the harness's research tool / memory. Pinned: stays loaded next
+# to the chat model. Get it with:
+#   lmh runner pull gpustack/bge-reranker-v2-m3-GGUF bge-reranker-v2-m3-Q8_0.gguf
+path = "C:/models/bge-reranker-v2-m3-GGUF/bge-reranker-v2-m3-Q8_0.gguf"
+kind = "rerank"
+pinned = true
+ctx = 8192
+parallel = 4
+args = ["-ub", "1024", "-b", "2048"]
+aliases = ["reranker"]
 
 # Let llama-server download from Hugging Face on first load:
 # [models."qwen3-8b"]

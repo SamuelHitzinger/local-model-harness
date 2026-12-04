@@ -2,8 +2,8 @@
 # Sync the repo to the GPU box over SSH and restart the runner.
 #   scripts/deploy-runner.sh [user@host] [remote_dir]
 set -euo pipefail
-HOST="${1:-${LMH_RUNNER_SSH:-samue@samuel-pc}}"
-DEST="${2:-${LMH_RUNNER_DIR:-C:/Users/samue/Projects/local-model-harness}}"
+HOST="${1:-${LMH_RUNNER_SSH:-user@gpu-box}}"
+DEST="${2:-${LMH_RUNNER_DIR:-C:/lmh}}"
 cd "$(dirname "$0")/.."
 tar --exclude=.git --exclude=.venv --exclude='__pycache__' --exclude=.pytest_cache \
     --exclude=.ruff_cache --exclude=lmh.toml --exclude=runner.toml -czf - . \

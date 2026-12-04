@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
+import re
 from datetime import datetime
 from typing import Annotated
 from zoneinfo import ZoneInfo
@@ -35,18 +36,32 @@ def _eval(node: ast.AST) -> float:
         return _NAMES[node.func.id](*[_eval(a) for a in node.args])
     if isinstance(node, ast.List | ast.Tuple):
         return [_eval(e) for e in node.elts]  # type: ignore[return-value]
-    raise ValueError(f"unsupported expression: {ast.dump(node)[:80]}")
+    raise ValueError(
+        f"unsupported expression ({type(node).__name__}). The calculator only evaluates "
+        "numbers, operators and math functions; use the python tool for dates, text or "
+        "anything else"
+    )
 
 
-@tool
+@tool(pure=True)
 def calculator(
     expression: Annotated[
-        str, "Math expression, e.g. 'sqrt(2) * (3 + 4)**2' (math module names ok)"
+        str, "Numeric expression, e.g. 'sqrt(2) * (3 + 4)**2' or 'factorial(5) / 3'"
     ],
 ) -> ToolResult:
-    """Evaluate a math expression exactly. Use this instead of doing arithmetic in your head."""
+    """Evaluate one numeric expression exactly: + - * / // % ** (or ^), parentheses and math
+    functions (sqrt, log, sin, factorial, ...). Use it instead of mental arithmetic. Numbers
+    only: use python for anything else (dates, text, loops, several steps)."""
+    # Calculator notation: 3! -> factorial(3), 2^10 -> 2**10.
+    expr = re.sub(r"(\d+)!", r"factorial(\1)", expression).replace("^", "**")
     try:
-        return ToolResult(repr(_eval(ast.parse(expression, mode="eval"))))
+        return ToolResult(repr(_eval(ast.parse(expr, mode="eval"))))
+    except SyntaxError:
+        return ToolResult(
+            f"Error: {expression!r} is not a valid numeric expression. Write plain math "
+            "such as 'sqrt(2) * (3 + 4)**2'; use python for anything else.",
+            True,
+        )
     except Exception as e:
         return ToolResult(f"Error: {e}", True)
 

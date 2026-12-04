@@ -48,6 +48,31 @@ class EventRenderer:
                 f"  [{style}]{mark}[/] [dim]{ev.call.name} {ev.duration_s:.1f}s:[/] "
                 f"[dim]{escape(out)}{more}[/]"
             )
+        elif ev.type == "plan":
+            self._switch(None)
+            marks = {"done": "[green]✔[/]", "in_progress": "[yellow]▸[/]", "pending": "[dim]○[/]"}
+            c.print("[bold magenta]plan[/]")
+            for s in ev.steps:
+                c.print(f"  {marks.get(s['status'], '○')} {escape(s['step'])}")
+        elif ev.type == "memory":
+            self._switch(None)
+            c.print(f"[dim magenta]memory: {len(ev.items)} item(s) attached[/]")
+            if self.verbose:
+                for item in ev.items:
+                    c.print(f"[dim]  - {escape(item[:200])}[/]")
+        elif ev.type == "compacted":
+            self._switch(None)
+            how = "summarised" if ev.summary else "dropped"
+            cached = " (cached summary)" if ev.cached else ""
+            c.print(f"[dim magenta]context: {ev.dropped_messages} older messages {how}{cached}[/]")
+        elif ev.type == "verify":
+            self._switch(None)
+            if ev.ok:
+                c.print("[dim green]✔ answer checked[/]")
+            else:
+                c.print("[yellow]⟳ revising answer:[/]")
+                for p in ev.problems:
+                    c.print(f"[yellow]  - {escape(p)}[/]")
         elif ev.type == "error":
             self._switch(None)
             c.print(f"[bold red]error:[/] {escape(ev.message)}")

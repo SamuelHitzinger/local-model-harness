@@ -9,7 +9,9 @@ local runs require user approval unless ``auto_approve = true``.
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import re
 import shutil
 import sys
 from typing import Annotated
@@ -17,6 +19,32 @@ from typing import Annotated
 from lmh.tools.base import ToolContext, ToolResult, tool
 
 _MAX_OUT = 12000
+
+
+def echo_last_expression(code: str) -> str:
+    """Like a REPL / notebook cell: if the code ends with an expression, print its value.
+    Small models often write ``len(s)`` instead of ``print(len(s))`` and get nothing back."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code  # let Python report it
+    if not tree.body or not isinstance(tree.body[-1], ast.Expr):
+        return code
+    last = tree.body[-1]
+    value = last.value
+    if isinstance(value, ast.Call) and getattr(value.func, "id", None) == "print":
+        return code
+    expr = ast.get_source_segment(code, value)
+    if expr is None:
+        return code
+    # Line breaks as Python counts them (str.splitlines also splits on \x0c, U+2028...).
+    lines = re.findall(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$", code)
+    col = len(lines[last.lineno - 1].encode()[: last.col_offset].decode(errors="ignore"))
+    start = sum(len(ln) for ln in lines[: last.lineno - 1]) + col  # col_offset is in bytes
+    return (
+        code[:start]
+        + f"__lmh_value = ({expr})\nif __lmh_value is not None:\n    print(repr(__lmh_value))\n"
+    )
 
 
 async def _run(cmd: list[str], *, stdin: str | None, cwd: str, timeout: float) -> ToolResult:
@@ -38,6 +66,8 @@ async def _run(cmd: list[str], *, stdin: str | None, cwd: str, timeout: float) -
     text = out.decode(errors="replace")
     if len(text) > _MAX_OUT:
         text = text[:_MAX_OUT] + f"\n[truncated {len(text) - _MAX_OUT} chars]"
+    if not text.strip() and proc.returncode == 0:
+        text = "(no output - print() the values you need)"
     status = f"[exit code {proc.returncode}]"
     return ToolResult(f"{text}\n{status}".strip(), proc.returncode != 0)
 
@@ -47,8 +77,9 @@ async def python(
     code: Annotated[str, "Python 3 source. Use print() to show results."],
     ctx: ToolContext,
 ) -> ToolResult:
-    """Execute Python code and return stdout/stderr. Good for math, data processing and \
-checking facts precisely. Files in the working directory persist between calls."""
+    """Execute Python code and return what it prints (print() your result!). Use it for \
+anything beyond a single arithmetic expression: dates and times, text processing, loops and \
+search, data and statistics. Files in the working directory persist between calls."""
     cfg = ctx.config("python")
     runtime = cfg.get("runtime", "auto")
     timeout = float(cfg.get("timeout", 60))
@@ -56,6 +87,7 @@ checking facts precisely. Files in the working directory persist between calls."
     if runtime == "auto":
         runtime = "docker" if shutil.which("docker") else "local"
 
+    code = echo_last_expression(code)
     if runtime == "docker":
         image = cfg.get("image", "python:3.13-slim")
         cmd = [

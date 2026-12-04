@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -41,11 +43,13 @@ class OpenAICompatProvider(Provider):
             raise ProviderError(
                 f"{self.name}: cannot list models at {self.base_url}: {type(e).__name__} {e}".strip()
             ) from e
-        return [m["id"] for m in r.json().get("data", [])]
+        # Skip helper models (lmh-runner marks rerankers/embedders with "kind").
+        return [m["id"] for m in r.json().get("data", []) if m.get("kind", "chat") == "chat"]
 
     async def stream_chat(self, payload: dict[str, Any]) -> AsyncIterator[RawDelta]:
         body = {**payload, "stream": True}
         body.setdefault("stream_options", {"include_usage": True})
+        dump = _Dump.open(self.name, body)
         try:
             async with self._client.stream("POST", "/chat/completions", json=body) as resp:
                 if resp.status_code >= 400:
@@ -60,15 +64,72 @@ class OpenAICompatProvider(Provider):
                     if delta is _STOP:
                         break
                     if delta is not None:
+                        if dump:
+                            dump.add(delta)
                         yield delta
         except httpx.HTTPError as e:
             raise ProviderError(f"{self.name}: {type(e).__name__}: {e}") from e
+        finally:
+            if dump:
+                dump.close()
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
 
 _STOP = RawDelta()
+
+
+class _Dump:
+    """Debug aid: with ``LMH_DUMP_REQUESTS=path.jsonl`` every request body and the raw
+    streamed reply are appended as one JSON line (for replaying against other servers)."""
+
+    def __init__(self, path: str, provider: str, body: dict[str, Any]) -> None:
+        self.path, self.provider, self.body = path, provider, body
+        self.content: list[str] = []
+        self.reasoning: list[str] = []
+        self.finish: str | None = None
+        self.usage: Usage | None = None
+
+    @classmethod
+    def open(cls, provider: str, body: dict[str, Any]) -> _Dump | None:
+        path = os.environ.get("LMH_DUMP_REQUESTS")
+        return cls(path, provider, body) if path else None
+
+    def add(self, d: RawDelta) -> None:
+        self.content.append(d.content or "")
+        self.reasoning.append(d.reasoning or "")
+        self.finish = d.finish_reason or self.finish
+        self.usage = d.usage or self.usage
+
+    def close(self) -> None:
+        record = {
+            "provider": self.provider,
+            "request": self.body,
+            "response": {
+                "content": "".join(self.content),
+                "reasoning": "".join(self.reasoning),
+                "finish_reason": self.finish,
+                "usage": self.usage.model_dump() if self.usage else None,
+            },
+        }
+        with contextlib.suppress(OSError), open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _usage(u: dict[str, Any], t: dict[str, Any]) -> Usage:
+    """OpenAI ``usage`` plus llama-server ``timings`` (cache hits, prefill/decode time)."""
+    details = u.get("prompt_tokens_details") or {}
+    cached = details.get("cached_tokens") or t.get("cache_n") or 0
+    prompt = u.get("prompt_tokens") or ((t.get("prompt_n") or 0) + (t.get("cache_n") or 0))
+    return Usage(
+        prompt_tokens=prompt or 0,
+        completion_tokens=u.get("completion_tokens") or t.get("predicted_n") or 0,
+        cached_tokens=cached,
+        prompt_ms=float(t.get("prompt_ms") or 0.0),
+        gen_ms=float(t.get("predicted_ms") or 0.0),
+        requests=1,
+    )
 
 
 def _parse_sse_line(line: str) -> RawDelta | None:
@@ -87,12 +148,8 @@ def _parse_sse_line(line: str) -> RawDelta | None:
         raise ProviderError(f"stream error: {msg}", body=json.dumps(chunk))
 
     out = RawDelta()
-    if chunk.get("usage"):
-        u = chunk["usage"]
-        out.usage = Usage(
-            prompt_tokens=u.get("prompt_tokens") or 0,
-            completion_tokens=u.get("completion_tokens") or 0,
-        )
+    if chunk.get("usage") or chunk.get("timings"):
+        out.usage = _usage(chunk.get("usage") or {}, chunk.get("timings") or {})
     for choice in chunk.get("choices") or []:
         d = choice.get("delta") or choice.get("message") or {}
         out.content = d.get("content") or None

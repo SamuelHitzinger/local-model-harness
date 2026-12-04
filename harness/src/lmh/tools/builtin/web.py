@@ -24,33 +24,34 @@ USER_AGENT = (
 )
 
 
-@tool(timeout=60)
+@tool(timeout=60, pure=True)
 async def web_search(
     query: Annotated[str, "Search query. Be specific; include names, dates, versions."],
     ctx: ToolContext,
     max_results: Annotated[int, "Number of results (1-20)"] = 6,
 ) -> ToolResult:
     """Search the web. Returns titles, URLs and snippets. Use fetch_url to read a result in full."""
-    cfg = ctx.config("web_search")
-    max_results = max(1, min(int(max_results), 20))
-    backend = cfg.get("backend", "auto")
-    if backend == "auto":
-        backend = "searxng" if cfg.get("url") else "ddgs"
-
-    if backend == "searxng":
-        results = await _searxng(ctx.http, cfg["url"], query, max_results)
-    elif backend == "brave":
-        key = cfg.get("api_key") or os.environ.get("BRAVE_API_KEY", "")
-        results = await _brave(ctx.http, key, query, max_results)
-    else:
-        results = await asyncio.to_thread(_ddgs, query, max_results, cfg.get("region", "wt-wt"))
-
+    results = await search(ctx, query, max(1, min(int(max_results), 20)))
     if not results:
         return ToolResult(f"No results for {query!r}.")
     lines = []
     for i, r in enumerate(results, 1):
         lines.append(f"[{i}] {r['title']}\n    {r['url']}\n    {r.get('snippet', '').strip()}")
     return ToolResult("\n".join(lines))
+
+
+async def search(ctx: ToolContext, query: str, n: int) -> list[dict[str, Any]]:
+    """Run a web search with the configured backend: [{title, url, snippet}]."""
+    cfg = ctx.config("web_search")
+    backend = cfg.get("backend", "auto")
+    if backend == "auto":
+        backend = "searxng" if cfg.get("url") else "ddgs"
+    if backend == "searxng":
+        return await _searxng(ctx.http, cfg["url"], query, n)
+    if backend == "brave":
+        key = cfg.get("api_key") or os.environ.get("BRAVE_API_KEY", "")
+        return await _brave(ctx.http, key, query, n)
+    return await asyncio.to_thread(_ddgs, query, n, cfg.get("region", "wt-wt"))
 
 
 async def _searxng(http: httpx.AsyncClient, url: str, query: str, n: int) -> list[dict[str, Any]]:
@@ -90,7 +91,7 @@ def _ddgs(query: str, n: int, region: str) -> list[dict[str, Any]]:
     ]
 
 
-@tool(timeout=60)
+@tool(timeout=60, pure=True)
 async def fetch_url(
     url: Annotated[str, "Absolute http(s) URL to read"],
     ctx: ToolContext,
@@ -100,29 +101,43 @@ async def fetch_url(
     """Fetch a web page and return its main content as Markdown (boilerplate removed)."""
     if not url.startswith(("http://", "https://")):
         return ToolResult("Error: url must start with http:// or https://", True)
-    r = await ctx.http.get(
-        url, headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=30.0
-    )
-    if r.status_code >= 400:
-        return ToolResult(f"Error: HTTP {r.status_code} fetching {url}", True)
-    ctype = r.headers.get("content-type", "")
-    if "html" in ctype or not ctype:
-        text = await asyncio.to_thread(_html_to_markdown, r.text, str(r.url))
-    elif ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
-        text = r.text
-    else:
-        return ToolResult(f"Unsupported content type {ctype!r} at {url}.", True)
+    try:
+        final_url, text = await fetch_text(ctx, url)
+    except FetchError as e:
+        return ToolResult(f"Error: {e}", True)
 
     total = len(text)
     max_chars = max(500, min(int(max_chars), 40000))
     chunk = text[start : start + max_chars]
-    header = f"# {r.url}\n"
+    header = f"# {final_url}\n"
     if start + max_chars < total:
         chunk += (
             f"\n\n[showing characters {start}-{start + len(chunk)} of {total}; "
             f"call fetch_url again with start={start + max_chars} to continue]"
         )
     return ToolResult(header + chunk)
+
+
+class FetchError(RuntimeError):
+    pass
+
+
+async def fetch_text(ctx: ToolContext, url: str, *, timeout: float = 30.0) -> tuple[str, str]:
+    """Download a page and return ``(final_url, main text as markdown)``."""
+    try:
+        r = await ctx.http.get(
+            url, headers={"User-Agent": USER_AGENT}, follow_redirects=True, timeout=timeout
+        )
+    except httpx.HTTPError as e:
+        raise FetchError(f"{type(e).__name__} fetching {url}") from e
+    if r.status_code >= 400:
+        raise FetchError(f"HTTP {r.status_code} fetching {url}")
+    ctype = r.headers.get("content-type", "")
+    if "html" in ctype or not ctype:
+        return str(r.url), await asyncio.to_thread(_html_to_markdown, r.text, str(r.url))
+    if ctype.startswith("text/") or "json" in ctype or "xml" in ctype:
+        return str(r.url), r.text
+    raise FetchError(f"unsupported content type {ctype!r} at {url}")
 
 
 def _html_to_markdown(html: str, url: str) -> str:

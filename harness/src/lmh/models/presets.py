@@ -21,6 +21,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         # the "template" strategy - the model's template renders the tools, the harness
         # parses calls and reasoning, and generation stops after the tool call.
         "tool_mode": "template",
+        "tool_format": "apertus",
         "reasoning_tags": [("<|inner_prefix|>", "<|inner_suffix|>"), ("<think>", "</think>")],
         "stop": ["<|tools_suffix|>", "<|tool_output_start|>"],
         "sampling": {"temperature": 0.8, "top_p": 0.9},

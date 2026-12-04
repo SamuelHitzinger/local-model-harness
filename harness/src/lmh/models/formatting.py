@@ -51,13 +51,20 @@ def render_prompted_tools(tools: list[ToolSpec]) -> str:
     return PROMPTED_TOOLS_TEMPLATE.format(tools="\n".join(lines))
 
 
+HARNESS = "harness"  # Message.name of notes the harness adds as user messages
+
+
 def _reasoning_cutoff(messages: list[Message], keep: str) -> int:
     """Index from which assistant reasoning is sent back to the model."""
     if keep == "all":
         return 0
     if keep == "none":
         return len(messages)
-    last_user = max((i for i, m in enumerate(messages) if m.role == "user"), default=-1)
+    # Harness notes (name="harness", e.g. a revision request) are part of the turn.
+    last_user = max(
+        (i for i, m in enumerate(messages) if m.role == "user" and m.name != HARNESS),
+        default=-1,
+    )
     return last_user + 1
 
 
@@ -124,4 +131,12 @@ def to_prompted(messages: list[Message], profile: ModelProfile) -> list[dict[str
         else:
             out.append({"role": m.role, "content": m.content})
     flush_results()
-    return out
+    # Tool results travel as user messages here; merge them with a following user
+    # message (e.g. a harness note) - many templates require strict alternation.
+    merged: list[dict[str, Any]] = []
+    for d in out:
+        if merged and d["role"] == "user" and merged[-1]["role"] == "user":
+            merged[-1] = {**merged[-1], "content": f"{merged[-1]['content']}\n\n{d['content']}"}
+        else:
+            merged.append(d)
+    return merged

@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -44,6 +44,27 @@ class HarnessSettings(BaseModel):
     parallel_tools: bool = True
     system_prompt: str | None = None
     log_level: str = "WARNING"
+    # Record every agent run to <data_dir>/traces/YYYY-MM-DD.jsonl.
+    traces: bool = True
+    # Agent features (each can be overridden per model: [models.X] agent = {...}).
+    plan: bool = True  # update_plan tool + plan reminders
+    auto_memory: bool = True  # attach relevant memories/notes to user messages
+    summarize: bool = True  # summarise old turns when the context fills up
+    verify: Literal["off", "auto", "always"] = "off"  # check answers before returning
+    verify_rounds: int = 1
+
+
+class RetrievalConfig(BaseModel):
+    """Ranking for research, notes search and memory recall."""
+
+    # A reranker served by an OpenAI-style provider with /rerank (llama-server
+    # --reranking, lmh-runner). Unset = BM25 only.
+    rerank_provider: str | None = None
+    rerank_model: str | None = None
+    # Seconds to wait for the reranker before falling back to BM25.
+    rerank_timeout: float = 30.0
+    # Folders of .md/.txt notes searchable by search_notes and auto memory.
+    knowledge_dirs: list[Path] = Field(default_factory=list)
 
 
 class ToolsConfig(BaseModel):
@@ -74,6 +95,7 @@ class Config(BaseModel):
     models: dict[str, dict[str, Any]] = Field(default_factory=dict)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     mcp: MCPConfig = Field(default_factory=MCPConfig)
+    retrieval: RetrievalConfig = Field(default_factory=RetrievalConfig)
     server: ServerSettings = Field(default_factory=ServerSettings)
     source: Path | None = None
 

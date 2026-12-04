@@ -146,9 +146,9 @@ async def test_builtin_calculator_and_files(tmp_path):
     assert not r.is_error and (tmp_path / "a/b.txt").read_text() == "hi"
     r = await reg.execute(ToolCall(name="read_file", arguments={"path": "../etc/passwd"}), ctx)
     assert r.is_error and "outside the workspace" in r.output
-    await reg.execute(ToolCall(name="remember", arguments={"fact": "Samuel likes Apertus"}), ctx)
+    await reg.execute(ToolCall(name="remember", arguments={"fact": "The user likes Apertus"}), ctx)
     r = await reg.execute(ToolCall(name="recall", arguments={"query": "apertus"}), ctx)
-    assert "Samuel likes Apertus" in r.output
+    assert "The user likes Apertus" in r.output
 
 
 async def test_duplicate_calls_execute_once(scripted, tmp_path):

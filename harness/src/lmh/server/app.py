@@ -133,14 +133,22 @@ def create_app(harness: Harness) -> FastAPI:
     async def _agent(model, body, messages, sampling, writer, stream):
         opts = body.get("lmh") or {}
         tool_opt = opts.get("tools", True)
+        overrides = {
+            k: opts[k] for k in ("verify", "plan", "auto_memory", "summarize") if k in opts
+        }
         agent = harness.agent(
             model,
             tools=tool_opt if isinstance(tool_opt, list) else None,
             approve=approve,
             max_steps=opts.get("max_steps"),
+            source="api",
+            **overrides,
         )
         events = agent.run(messages, sampling=sampling, use_tools=tool_opt is not False)
         show_tools = opts.get("show_tool_activity", True)
+        # With verification on, a draft may be replaced: stream drafts into the
+        # reasoning channel and send the final answer as content at the end.
+        hold_text = agent.config.verify != "off"
 
         if not stream:
             final: TurnComplete | None = None
@@ -157,26 +165,54 @@ def create_app(harness: Harness) -> FastAPI:
             }
             return out
 
+        # Text before a tool call ("Let me look that up...") is activity, not the answer.
+        # Hold a step's first characters until we know: a tool call -> reasoning channel;
+        # more than `preamble_chars` without one -> it's the answer, stream as content.
+        preamble_chars = int(opts.get("preamble_chars", 200))
+
         async def gen() -> AsyncIterator[str]:
             yield writer.chunk({"role": "assistant", "content": ""})
+            held: list[str] = []
+            streaming = False  # this step's text is going out as content
+            sent = ""  # this step's text that went out as content
             async for ev in events:
-                if ev.type == "reasoning":
+                if ev.type == "step":
+                    held, streaming, sent = [], False, ""
+                elif ev.type == "reasoning":
                     yield writer.chunk({"reasoning_content": ev.text})
                 elif ev.type == "text":
-                    yield writer.chunk({"content": ev.text})
-                elif ev.type == "tool_start" and show_tools:
-                    args = json.dumps(ev.call.arguments, ensure_ascii=False)
-                    line = f"\n\n🔧 {ev.call.name}({args[:300]})\n"
-                    yield writer.chunk({"reasoning_content": line})
-                elif ev.type == "tool_end" and show_tools:
-                    status = "❌" if ev.is_error else "✅"
-                    preview = ev.output[:200].replace("\n", " ")
-                    line = f"{status} {ev.call.name} ({ev.duration_s:.1f}s): {preview}\n\n"
-                    yield writer.chunk({"reasoning_content": line})
+                    if hold_text:
+                        yield writer.chunk({"reasoning_content": ev.text})
+                    elif streaming:
+                        sent += ev.text
+                        yield writer.chunk({"content": ev.text})
+                    else:
+                        held.append(ev.text)
+                        if sum(map(len, held)) > preamble_chars:
+                            streaming = True
+                            sent += "".join(held)
+                            yield writer.chunk({"content": "".join(held)})
+                            held = []
+                elif ev.type == "done":  # the model's response for this step is complete
+                    if held:
+                        to_content = not ev.message.tool_calls
+                        key = "content" if to_content else "reasoning_content"
+                        yield writer.chunk({key: "".join(held)})
+                        if to_content:
+                            sent += "".join(held)
+                        held = []
                 elif ev.type == "error":
                     yield writer.chunk({"content": f"\n\n[harness error: {ev.message}]"}, "stop")
                 elif ev.type == "turn_complete":
+                    final = ev.message.content
+                    if hold_text or not sent:  # e.g. calls dropped at the step limit
+                        yield writer.chunk({"content": final})
+                    elif final.startswith(sent) and len(final) > len(sent):
+                        # Text the parser recovered at the end (e.g. a broken tool call).
+                        yield writer.chunk({"content": final[len(sent) :]})
                     yield writer.chunk({}, "stop", usage=_usage(ev.usage))
+                elif show_tools and (line := _activity_line(ev)):
+                    yield writer.chunk({"reasoning_content": line})
             yield "data: [DONE]\n\n"
 
         return StreamingResponse(_safe(gen(), writer), media_type="text/event-stream")
@@ -190,6 +226,8 @@ def create_app(harness: Harness) -> FastAPI:
             tools=body.get("tools"),
             approve=approve,
             max_steps=body.get("max_steps"),
+            source="api-events",
+            **{k: body[k] for k in ("verify", "plan", "auto_memory", "summarize") if k in body},
         )
         messages = messages_from_openai(body.get("messages", []))
 
@@ -204,6 +242,30 @@ def create_app(harness: Harness) -> FastAPI:
         return JSONResponse({"error": str(exc)}, status_code=404)
 
     return app
+
+
+def _activity_line(ev: Any) -> str | None:
+    """Short human-readable line for tool/plan/memory/verify events."""
+    if ev.type == "tool_start":
+        args = json.dumps(ev.call.arguments, ensure_ascii=False)
+        return f"\n\n🔧 {ev.call.name}({args[:300]})\n"
+    if ev.type == "tool_end":
+        status = "❌" if ev.is_error else "✅"
+        preview = ev.output[:200].replace("\n", " ")
+        return f"{status} {ev.call.name} ({ev.duration_s:.1f}s): {preview}\n\n"
+    if ev.type == "plan":
+        marks = {"done": "☑", "in_progress": "▸", "pending": "☐"}
+        steps = "\n".join(f"{marks.get(s['status'], '☐')} {s['step']}" for s in ev.steps)
+        return f"\n\n📋 Plan\n{steps}\n\n"
+    if ev.type == "memory":
+        return f"\n🧠 {len(ev.items)} memory item(s) attached\n"
+    if ev.type == "compacted":
+        return f"\n🗜️ {ev.dropped_messages} older messages summarised\n"
+    if ev.type == "verify":
+        if ev.ok:
+            return "\n🔎 answer checked ✅\n"
+        return "\n🔎 revising answer:\n" + "\n".join(f"- {p}" for p in ev.problems) + "\n\n"
+    return None
 
 
 def _usage(u: Usage) -> dict[str, int]:

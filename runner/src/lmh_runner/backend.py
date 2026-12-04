@@ -46,7 +46,11 @@ class LlamaServerBackend:
             cmd += ["--mmproj", str(s.mmproj)]
         if s.chat_template_file:
             cmd += ["--chat-template-file", str(s.chat_template_file)]
-        if s.reasoning_format:
+        if s.kind == "rerank":
+            cmd += ["--reranking"]
+        elif s.kind == "embedding":
+            cmd += ["--embeddings"]
+        elif s.reasoning_format:
             cmd += ["--reasoning-format", s.reasoning_format]
         cmd += self.settings.default_args + s.args
         return cmd

@@ -2,8 +2,11 @@
 
 from lmh.protocol.events import (
     AgentEvent,
+    ContextCompacted,
     Done,
     ErrorEvent,
+    MemoryRecalled,
+    PlanUpdated,
     ProviderEvent,
     ReasoningDelta,
     StepStart,
@@ -13,15 +16,19 @@ from lmh.protocol.events import (
     ToolStarted,
     TurnComplete,
     Usage,
+    Verification,
 )
 from lmh.protocol.messages import Conversation, Message, Role, ToolCall, ToolSpec
 
 __all__ = [
     "AgentEvent",
+    "ContextCompacted",
     "Conversation",
     "Done",
     "ErrorEvent",
+    "MemoryRecalled",
     "Message",
+    "PlanUpdated",
     "ProviderEvent",
     "ReasoningDelta",
     "Role",
@@ -34,4 +41,5 @@ __all__ = [
     "ToolStarted",
     "TurnComplete",
     "Usage",
+    "Verification",
 ]

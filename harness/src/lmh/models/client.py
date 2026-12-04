@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from lmh.models import formatting
+from lmh.models.grammar import TOOL_FORMATS, json_grammar, tool_call_grammar
 from lmh.models.profile import ModelProfile, Sampling
 from lmh.parsing.assembler import ResponseAssembler
 from lmh.protocol.events import ProviderEvent, Usage
@@ -24,6 +25,64 @@ class ModelClient:
         self.tool_strategy = (
             profile.tool_mode if profile.tool_mode in ("prompted", "template") else "native"
         )
+        # Turned off if the server rejects the "grammar" field.
+        self.grammar_enabled = profile.grammar
+        self._grammar_cache: dict[tuple[str, ...], str] = {}
+        # How to ask for JSON output (verifier etc.): "schema" = response_format,
+        # "grammar" = GBNF, "none" = parse leniently. Template-strategy models run
+        # with --special, where llama-server's json_schema parser chokes on the
+        # end-of-turn token, so they start with the grammar. Downgraded on errors.
+        self.json_mode = (
+            "grammar" if self.tool_strategy == "template" and self.grammar_enabled else "schema"
+        )
+
+    def grammar_format(self, tools: list[ToolSpec] | None) -> str | None:
+        """Tool-call syntax to constrain with a grammar, or None."""
+        if not tools or not self.grammar_enabled or self.profile.tool_mode == "off":
+            return None
+        if self.tool_strategy == "prompted":
+            return "hermes"
+        if self.tool_strategy == "template" and self.profile.tool_format in TOOL_FORMATS:
+            return self.profile.tool_format
+        return None
+
+    def json_output(self, name: str, schema: dict[str, Any]) -> dict[str, Any]:
+        """Request fields that constrain the reply to ``schema`` (per ``json_mode``)."""
+        if self.json_mode == "schema":
+            return {
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": name, "schema": schema},
+                }
+            }
+        if self.json_mode == "grammar":
+            return {"grammar": json_grammar(schema)}
+        return {}
+
+    def downgrade_json_mode(self) -> bool:
+        """Step to the next ``json_mode`` after a failure; False if none is left."""
+        order = ["schema", "grammar", "none"]
+        i = order.index(self.json_mode) + 1
+        if i >= len(order):
+            return False
+        log.info(
+            "%s: JSON output via %s failed; trying %s", self.profile.name, self.json_mode, order[i]
+        )
+        self.json_mode = order[i]
+        return True
+
+    def _grammar(self, fmt: str, tools: list[ToolSpec], calls: bool = True) -> str:
+        key = (fmt, str(calls), *(t.model_dump_json() for t in tools))
+        if key not in self._grammar_cache:
+            p = self.profile
+            self._grammar_cache[key] = tool_call_grammar(
+                tools,
+                fmt,
+                p.reasoning_tags,
+                reasoning_starts_open=p.reasoning_starts_open,
+                calls=calls,
+            )
+        return self._grammar_cache[key]
 
     def build_payload(
         self,
@@ -33,7 +92,10 @@ class ModelClient:
         tools: list[ToolSpec] | None = None,
         sampling: Sampling | None = None,
         extra: dict[str, Any] | None = None,
+        allow_calls: bool = True,
     ) -> dict[str, Any]:
+        """``allow_calls=False`` keeps the tools in the prompt (prompt-cache friendly) but
+        asks for a text answer: tool_choice "none" natively, a text-only grammar otherwise."""
         p = self.profile
         tools = tools if (tools and p.tool_mode != "off") else []
         prompted = bool(tools) and self.tool_strategy == "prompted"
@@ -57,8 +119,12 @@ class ModelClient:
             tmpl["tools"] = [t.to_openai() for t in tools]
         elif tools and not prompted:
             payload["tools"] = [t.to_openai() for t in tools]
+            if not allow_calls:
+                payload["tool_choice"] = "none"
         if p.stop:
             payload["stop"] = p.stop
+        if fmt := self.grammar_format(tools):
+            payload["grammar"] = self._grammar(fmt, tools, calls=allow_calls)
 
         if p.thinking is not None:
             tmpl.setdefault("enable_thinking", p.thinking)
@@ -80,20 +146,38 @@ class ModelClient:
         tools: list[ToolSpec] | None = None,
         sampling: Sampling | None = None,
         extra: dict[str, Any] | None = None,
+        allow_calls: bool = True,
     ) -> AsyncIterator[ProviderEvent]:
-        """Stream one model response as clean provider events (ends with ``Done``)."""
-        try:
-            async for ev in self._stream_once(messages, system, tools, sampling, extra):
-                yield ev
-        except _RetryPrompted:
-            log.info("%s: server rejected native tools; switching to prompted", self.profile.name)
-            self.tool_strategy = "prompted"
-            async for ev in self._stream_once(messages, system, tools, sampling, extra):
-                yield ev
+        """Stream one model response as clean provider events (ends with ``Done``).
 
-    async def _stream_once(self, messages, system, tools, sampling, extra):
+        If the server rejects a feature before producing output (native tools in
+        auto mode, or the grammar field), the client downgrades and retries.
+        """
+        for attempt in range(3):
+            try:
+                async for ev in self._stream_once(
+                    messages, system, tools, sampling, extra, allow_calls
+                ):
+                    yield ev
+                return
+            except (_RetryPrompted, _RetryNoGrammar) as retry:
+                if attempt == 2 or not isinstance(retry.__cause__, ProviderError):
+                    raise retry.__cause__ from None  # downgrading didn't help
+                if isinstance(retry, _RetryPrompted):
+                    log.info("%s: server rejected native tools; using prompted", self.profile.name)
+                    self.tool_strategy = "prompted"
+                else:
+                    log.info("%s: server rejected grammar; disabling it", self.profile.name)
+                    self.grammar_enabled = False
+
+    async def _stream_once(self, messages, system, tools, sampling, extra, allow_calls=True):
         payload = self.build_payload(
-            messages, system=system, tools=tools, sampling=sampling, extra=extra
+            messages,
+            system=system,
+            tools=tools,
+            sampling=sampling,
+            extra=extra,
+            allow_calls=allow_calls,
         )
         asm = ResponseAssembler(
             reasoning_tags=self.profile.reasoning_tags,
@@ -117,7 +201,10 @@ class ModelClient:
                 if d.finish_reason:
                     finish_reason = d.finish_reason
                 if d.usage:
-                    usage = d.usage
+                    # Some servers split usage and timings over chunks: keep what each has.
+                    usage = Usage(
+                        **{k: v or getattr(usage, k) for k, v in d.usage.model_dump().items()}
+                    )
         except ProviderError as e:
             if (
                 not started
@@ -126,7 +213,12 @@ class ModelClient:
                 and e.looks_like_tools_unsupported
             ):
                 raise _RetryPrompted from e
+            from_caller = bool(extra and "grammar" in extra)  # e.g. the verifier's JSON
+            if not started and "grammar" in payload and not from_caller and _mentions(e, "grammar"):
+                raise _RetryNoGrammar from e
             raise
+        if not usage.requests:
+            usage = usage.model_copy(update={"requests": 1})  # count it even without usage
         for ev in asm.finish(finish_reason, usage):
             yield ev
 
@@ -140,5 +232,13 @@ class ModelClient:
         return result
 
 
+def _mentions(e: ProviderError, word: str) -> bool:
+    return e.status in (400, 422) and word in (e.body or str(e)).lower()
+
+
 class _RetryPrompted(Exception):
+    pass
+
+
+class _RetryNoGrammar(Exception):
     pass

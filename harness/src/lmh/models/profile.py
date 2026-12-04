@@ -54,6 +54,22 @@ class ModelProfile(BaseModel):
             "tool calls are parsed in every mode."
         ),
     )
+    tool_format: str | None = Field(
+        None,
+        description=(
+            "The model's own tool-call syntax ('apertus' or 'hermes'), used by the template "
+            "strategy to build an output grammar. Prompted strategy always uses 'hermes'."
+        ),
+    )
+    grammar: bool = Field(
+        True,
+        description=(
+            "Constrain sampling with a GBNF grammar (llama.cpp) for template/prompted tool "
+            "strategies so tool calls are always well-formed: valid JSON, known tool names, "
+            "schema-typed arguments. Free text is unaffected. Disabled automatically if the "
+            "server rejects it."
+        ),
+    )
     # --- reasoning ----------------------------------------------------------
     reasoning_tags: list[tuple[str, str]] = Field(default_factory=lambda: [("<think>", "</think>")])
     reasoning_starts_open: bool = Field(
@@ -80,3 +96,11 @@ class ModelProfile(BaseModel):
         default_factory=dict, description="Merged verbatim into every request payload."
     )
     chat_template_kwargs: dict[str, Any] = Field(default_factory=dict)
+    # --- harness behaviour ----------------------------------------------------
+    agent: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Per-model overrides of the agent settings in [harness] (plan, auto_memory, "
+            "summarize, verify, verify_rounds, max_steps, system_prompt_extra, ...)."
+        ),
+    )
