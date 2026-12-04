@@ -15,7 +15,7 @@ import json
 from typing import Any
 
 from lmh.models.profile import ModelProfile
-from lmh.protocol.messages import Message, ToolSpec
+from lmh.protocol.messages import Message, ToolCall, ToolSpec
 
 PROMPTED_TOOLS_TEMPLATE = """\
 # Tools
@@ -68,6 +68,18 @@ def _reasoning_cutoff(messages: list[Message], keep: str) -> int:
     return last_user + 1
 
 
+# Apertus servers (vLLM on Keera and CSCS) reject a request whose history holds a tool
+# call with empty arguments ("{}": HTTP 400 "Invalid tool call"), which happens for
+# argument-less tools and for calls whose arguments could not be parsed.
+EMPTY_ARGS_PLACEHOLDER = '{"_": null}'
+
+
+def _native_arguments(call: ToolCall, profile: ModelProfile) -> str:
+    if not call.arguments and profile.tool_format == "apertus":
+        return EMPTY_ARGS_PLACEHOLDER
+    return call.arguments_json()
+
+
 def to_native(messages: list[Message], profile: ModelProfile) -> list[dict[str, Any]]:
     cutoff = _reasoning_cutoff(messages, profile.keep_reasoning)
     out: list[dict[str, Any]] = []
@@ -79,7 +91,7 @@ def to_native(messages: list[Message], profile: ModelProfile) -> list[dict[str, 
                     {
                         "id": c.id,
                         "type": "function",
-                        "function": {"name": c.name, "arguments": c.arguments_json()},
+                        "function": {"name": c.name, "arguments": _native_arguments(c, profile)},
                     }
                     for c in m.tool_calls
                 ]

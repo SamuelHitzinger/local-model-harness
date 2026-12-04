@@ -390,6 +390,26 @@ def _print_efficiency(rows: list[tuple[str, dict[str, Any]]]) -> None:
     console.print(t)
 
 
+def _print_revisions(results: list[Any], name: str = "") -> None:
+    from lmh.evals import revision_effect, vote_effect
+
+    if v := vote_effect(results):
+        console.print(
+            f"{name + ': ' if name else ''}vote of {v['samples']} on {v['n']} cases: voted {_pct(v['voted'])}, first sample "
+            f"{_pct(v['first'])}, sample mean {_pct(v['mean'])}, any sample {_pct(v['oracle'])}, "
+            f"unanimous {_pct(v['unanimous'])}"
+        )
+
+    if eff := revision_effect(results):
+        n = eff["n"]
+        console.print(
+            f"{name + ': ' if name else ''}verify revised {eff['revised']} answers: {eff['fixed']} fixed, "
+            f"{eff['broke']} broken, {eff['same']} same -> "
+            f"{eff['passed']}/{n} ({_pct(eff['passed'] / n)}) vs "
+            f"{eff['passed_without']}/{n} ({_pct(eff['passed_without'] / n)}) without revising"
+        )
+
+
 @eval_app.command("run")
 def eval_run(
     config: ConfigOpt = None,
@@ -442,6 +462,10 @@ def eval_run(
             "-j",
             help="Cases run at once (match the server's parallel slots, e.g. llama-server -np)",
         ),
+    ] = 1,
+    vote: Annotated[
+        int,
+        typer.Option(help="Sample each case N times and keep the majority answer"),
     ] = 1,
 ) -> None:
     """Run the eval suite (own dev cases and/or benchmark samples) and save the result."""
@@ -501,6 +525,7 @@ def eval_run(
                 on_result=show,
                 timeout=timeout,
                 concurrency=concurrency,
+                case_vote=vote,
                 **agent_overrides,
             )
             t = Table("category", "passed")
@@ -511,6 +536,7 @@ def eval_run(
             from lmh.evals import efficiency
 
             _print_efficiency([(name, efficiency(suite.results))])
+            _print_revisions(suite.results)
             total_s = sum(r.seconds for r in suite.results)
             console.print(
                 f"[bold]{name}: {suite.passed}/{len(suite.results)} passed[/] in {total_s:.0f}s"
@@ -596,6 +622,8 @@ def eval_compare(
     for suite in eff["a"]:
         rows += [(f"{suite} A", eff["a"][suite]), (f"{suite} B", eff["b"][suite])]
     _print_efficiency(rows)
+    for run_name, run in ((name_a, sa), (name_b, sb)):
+        _print_revisions(run.results, run_name)
     for w in report["warnings"]:
         console.print(f"[yellow]note: {escape(w)}[/]")
     if any(r["suite"] == "dev" for r in report["suites"]) and len(report["suites"]) > 2:

@@ -215,26 +215,41 @@ class GrammarBuilder:
         props: dict[str, Any] = schema.get("properties") or {}
         if not props:
             return self.primitive("object")
-        required = [k for k in schema.get("required", []) if k in props]
-        optional = [k for k in props if k not in required]
+        required = set(schema.get("required", []))
+        keys = list(props)
 
         def kv(key: str) -> str:
             value = self.schema(props[key], f"{name}-{key}", root)
             return f'{literal(json.dumps(key, ensure_ascii=False))} ws ":" ws {value}'
 
-        # Required properties first (declared order), then optional ones in any
-        # order. Unknown keys are not allowed.
-        opt_rule = None
-        if optional:
-            opt_rule = self.add(f"{name}-opt", " | ".join(f"({kv(k)})" for k in optional))
-        if required:
-            body = ' ws "," ws '.join(kv(k) for k in required)
-            if opt_rule:
-                body += f' (ws "," ws {opt_rule})*'
-        else:
-            assert opt_rule is not None
-            body = f'({opt_rule} (ws "," ws {opt_rule})*)?'
-        return self.add(name, f'"{{" ws {body} ws "}}"')
+        # Keys in declared order (the order templates render them in); optional ones
+        # may be skipped. Each key appears at most once and unknown keys are not
+        # allowed. ``rest[i]``: keys i.. after at least one key was written;
+        # ``first[i]``: keys i.. with nothing written yet.
+        pairs = [kv(k) for k in keys]
+        n = len(keys)
+        rest: list[str] = [""] * (n + 1)
+        for i in range(n - 1, 0, -1):  # rest[0] is never needed
+            item = f'ws "," ws {pairs[i]}'
+            tail = rest[i + 1]
+            if keys[i] not in required:
+                item = f"({item})?"
+            body = f"{item} {tail}".strip()
+            rest[i] = self.add(f"{name}-rest{i}", body)
+        first: list[str] = [""] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            this = f"{pairs[i]} {rest[i + 1] if i + 1 < n else ''}".strip()
+            if keys[i] in required:
+                first[i] = this
+                continue
+            later = first[i + 1]
+            if not later:
+                first[i] = f"({this})?"
+            elif later.endswith("?"):  # nothing required later: all of it is optional
+                first[i] = f"(({this}) | {later[:-1]})?"
+            else:
+                first[i] = f"(({this}) | {self.add(f'{name}-from{i + 1}', later)})"
+        return self.add(name, f'"{{" ws {first[0]} ws "}}"')
 
 
 def _resolve_ref(root: dict[str, Any], ref: str) -> Any:

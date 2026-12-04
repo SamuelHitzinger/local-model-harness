@@ -17,8 +17,10 @@ from lmh.evals.runner import (
     mcnemar_exact,
     paired_report,
     regrade,
+    revision_effect,
     run_case,
     run_suite,
+    vote_effect,
     wilson,
 )
 
@@ -33,7 +35,9 @@ __all__ = [
     "mcnemar_exact",
     "paired_report",
     "regrade",
+    "revision_effect",
     "run_case",
     "run_suite",
+    "vote_effect",
     "wilson",
 ]

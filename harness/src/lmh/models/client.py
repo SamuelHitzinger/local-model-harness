@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
@@ -9,7 +10,9 @@ from typing import Any
 from lmh.models import formatting
 from lmh.models.grammar import TOOL_FORMATS, json_grammar, tool_call_grammar
 from lmh.models.profile import ModelProfile, Sampling
+from lmh.models.schema_hints import hinted_parameters
 from lmh.parsing.assembler import ResponseAssembler
+from lmh.parsing.repetition import RepetitionGuard
 from lmh.protocol.events import ProviderEvent, Usage
 from lmh.protocol.messages import Message, ToolSpec
 from lmh.providers.base import Provider, ProviderError
@@ -71,18 +74,26 @@ class ModelClient:
         self.json_mode = order[i]
         return True
 
-    def _grammar(self, fmt: str, tools: list[ToolSpec], calls: bool = True) -> str:
-        key = (fmt, str(calls), *(t.model_dump_json() for t in tools))
+    def _grammar(
+        self, fmt: str, tools: list[ToolSpec], calls: bool = True, starts_open: bool = False
+    ) -> str:
+        key = (fmt, str(calls), str(starts_open), *(t.model_dump_json() for t in tools))
         if key not in self._grammar_cache:
             p = self.profile
             self._grammar_cache[key] = tool_call_grammar(
                 tools,
                 fmt,
                 p.reasoning_tags,
-                reasoning_starts_open=p.reasoning_starts_open,
+                reasoning_starts_open=p.reasoning_starts_open or starts_open,
                 calls=calls,
             )
         return self._grammar_cache[key]
+
+    def _rendered_tool(self, t: ToolSpec) -> dict[str, Any]:
+        """The tool as the model sees it (grammars use the original)."""
+        if not self.profile.schema_hints:
+            return t.to_openai()
+        return t.model_copy(update={"parameters": hinted_parameters(t.parameters)}).to_openai()
 
     def build_payload(
         self,
@@ -93,6 +104,8 @@ class ModelClient:
         sampling: Sampling | None = None,
         extra: dict[str, Any] | None = None,
         allow_calls: bool = True,
+        thinking: bool | None = None,
+        prefill_reasoning: bool = False,
     ) -> dict[str, Any]:
         """``allow_calls=False`` keeps the tools in the prompt (prompt-cache friendly) but
         asks for a text answer: tool_choice "none" natively, a text-only grammar otherwise."""
@@ -110,23 +123,38 @@ class ModelClient:
         if system_parts:
             wire.insert(0, {"role": "system", "content": "\n\n".join(system_parts)})
 
+        prefill_reasoning = prefill_reasoning and bool(p.reasoning_tags)
+        if prefill_reasoning:
+            # Start the reply inside the model's reasoning block (vLLM continues the
+            # final message): Apertus 8B skips reasoning when tools are offered otherwise.
+            wire.append({"role": "assistant", "content": p.reasoning_tags[0][0]})
         payload: dict[str, Any] = {"model": p.model, "messages": wire}
+        if prefill_reasoning:
+            payload["continue_final_message"] = True
+            payload["add_generation_prompt"] = False
+            thinking = True
         payload.update(p.sampling.merged(sampling).to_payload())
+        if "max_tokens" not in payload and p.max_output_tokens:
+            payload["max_tokens"] = p.max_output_tokens
         tmpl = dict(p.chat_template_kwargs)
         if tools and self.tool_strategy == "template":
             # The model's own chat template renders the tools; the server's tool
             # parser stays off and the harness parses calls from the text.
-            tmpl["tools"] = [t.to_openai() for t in tools]
+            tmpl["tools"] = [self._rendered_tool(t) for t in tools]
         elif tools and not prompted:
-            payload["tools"] = [t.to_openai() for t in tools]
+            payload["tools"] = [self._rendered_tool(t) for t in tools]
             if not allow_calls:
                 payload["tool_choice"] = "none"
         if p.stop:
             payload["stop"] = p.stop
         if fmt := self.grammar_format(tools):
-            payload["grammar"] = self._grammar(fmt, tools, calls=allow_calls)
+            payload["grammar"] = self._grammar(
+                fmt, tools, calls=allow_calls, starts_open=prefill_reasoning
+            )
 
-        if p.thinking is not None:
+        if thinking is not None:  # an explicit per-request choice wins
+            tmpl["enable_thinking"] = thinking
+        elif p.thinking is not None:
             tmpl.setdefault("enable_thinking", p.thinking)
         if p.reasoning_effort:
             payload["reasoning_effort"] = p.reasoning_effort
@@ -147,6 +175,8 @@ class ModelClient:
         sampling: Sampling | None = None,
         extra: dict[str, Any] | None = None,
         allow_calls: bool = True,
+        thinking: bool | None = None,
+        prefill_reasoning: bool = False,
     ) -> AsyncIterator[ProviderEvent]:
         """Stream one model response as clean provider events (ends with ``Done``).
 
@@ -155,10 +185,13 @@ class ModelClient:
         """
         for attempt in range(3):
             try:
-                async for ev in self._stream_once(
-                    messages, system, tools, sampling, extra, allow_calls
-                ):
-                    yield ev
+                once = self._stream_once(
+                    messages, system, tools, sampling, extra, allow_calls, thinking,
+                    prefill_reasoning,
+                )  # fmt: skip
+                async with contextlib.aclosing(once):  # a caller leaving early closes the request
+                    async for ev in once:
+                        yield ev
                 return
             except (_RetryPrompted, _RetryNoGrammar) as retry:
                 if attempt == 2 or not isinstance(retry.__cause__, ProviderError):
@@ -170,7 +203,10 @@ class ModelClient:
                     log.info("%s: server rejected grammar; disabling it", self.profile.name)
                     self.grammar_enabled = False
 
-    async def _stream_once(self, messages, system, tools, sampling, extra, allow_calls=True):
+    async def _stream_once(
+        self, messages, system, tools, sampling, extra, allow_calls=True, thinking=None,
+        prefill_reasoning=False,
+    ):  # fmt: skip
         payload = self.build_payload(
             messages,
             system=system,
@@ -178,33 +214,58 @@ class ModelClient:
             sampling=sampling,
             extra=extra,
             allow_calls=allow_calls,
+            thinking=thinking,
+            prefill_reasoning=prefill_reasoning,
         )
         asm = ResponseAssembler(
             reasoning_tags=self.profile.reasoning_tags,
-            starts_in_reasoning=self.profile.reasoning_starts_open,
+            starts_in_reasoning=self.profile.reasoning_starts_open or prefill_reasoning,
             known_tools=[t.name for t in tools or []],
         )
         finish_reason: str | None = None
         usage = Usage()
         started = False
+        guards = (
+            {"text": RepetitionGuard(), "reasoning": RepetitionGuard()}
+            if self.profile.stop_repetition
+            else {}
+        )
+        looped: str | None = None
         try:
-            async for d in self.provider.stream_chat(payload):
-                started = True
-                if d.reasoning:
-                    for ev in asm.feed_reasoning(d.reasoning):
+            stream = self.provider.stream_chat(payload)
+            async with contextlib.aclosing(stream):  # closing = the server stops generating
+                async for d in stream:
+                    started = True
+                    evs = []
+                    if d.reasoning:
+                        evs += asm.feed_reasoning(d.reasoning)
+                    if d.content:
+                        evs += asm.feed_content(d.content)
+                    for ev in evs:
                         yield ev
-                if d.content:
-                    for ev in asm.feed_content(d.content):
-                        yield ev
-                for tc in d.tool_calls:
-                    asm.feed_native_tool_call(tc)
-                if d.finish_reason:
-                    finish_reason = d.finish_reason
-                if d.usage:
-                    # Some servers split usage and timings over chunks: keep what each has.
-                    usage = Usage(
-                        **{k: v or getattr(usage, k) for k, v in d.usage.model_dump().items()}
-                    )
+                        channel = ev.type if ev.type in ("text", "reasoning") else None
+                        if channel and guards and guards[channel].feed(ev.text):
+                            looped = channel
+                            break  # nothing after the trigger
+                    if looped:
+                        # Leaving the stream closes the connection: the server stops too.
+                        g = guards[looped]
+                        log.warning(
+                            "%s: cut a repetition loop (%d x %r)",
+                            self.profile.name, g.repeats, g.unit[:40],
+                        )  # fmt: skip
+                        asm.trim(looped, g.excess_chars)
+                        finish_reason = "repetition"
+                        break
+                    for tc in d.tool_calls:
+                        asm.feed_native_tool_call(tc)
+                    if d.finish_reason and not looped:
+                        finish_reason = d.finish_reason
+                    if d.usage:
+                        # Some servers split usage and timings over chunks: keep what each has.
+                        usage = Usage(
+                            **{k: v or getattr(usage, k) for k, v in d.usage.model_dump().items()}
+                        )
         except ProviderError as e:
             if (
                 not started

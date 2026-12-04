@@ -41,7 +41,11 @@ class ToolResult:
 
 
 class ToolArgumentError(ValueError):
-    pass
+    """Bad arguments; ``params`` names the offending top-level parameters (if known)."""
+
+    def __init__(self, message: str, params: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.params = params or []
 
 
 class Tool(ABC):
@@ -91,11 +95,10 @@ class FunctionTool(Tool):
         try:
             return dict(self._model.model_validate(args))
         except ValidationError as e:
-            problems = "; ".join(
-                f"{'.'.join(map(str, err['loc'])) or 'arguments'}: {err['msg']}"
-                for err in e.errors()
-            )
-            raise ToolArgumentError(f"Invalid arguments for {self.name}: {problems}") from e
+            errors = e.errors()
+            problems = "; ".join(_problem(err) for err in errors)
+            params = list(dict.fromkeys(str(err["loc"][0]) for err in errors if err["loc"]))
+            raise ToolArgumentError(f"Invalid arguments for {self.name}: {problems}", params) from e
 
     async def run(self, args: dict[str, Any], ctx: ToolContext) -> str | ToolResult:
         kwargs = dict(args)
@@ -105,6 +108,15 @@ class FunctionTool(Tool):
         if inspect.isawaitable(result):
             result = await result
         return result if isinstance(result, ToolResult | str) else str(result)
+
+
+def _problem(err: Any) -> str:
+    where = ".".join(map(str, err["loc"])) or "arguments"
+    text = f"{where}: {err['msg']}"
+    if err.get("type") not in ("missing", "extra_forbidden") and "input" in err:
+        got = repr(err["input"])
+        text += f" (got {got[:60] + '...' if len(got) > 60 else got})"
+    return text
 
 
 def tool(

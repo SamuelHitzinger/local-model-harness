@@ -90,6 +90,24 @@ class ModelProfile(BaseModel):
     # --- generation ---------------------------------------------------------
     sampling: Sampling = Field(default_factory=Sampling)
     context_window: int = 16384
+    max_output_tokens: int | None = Field(
+        8192,
+        description=(
+            "Default cap on tokens per model call when sampling.max_tokens is unset "
+            "(bounds runaway generations; None = up to the server)."
+        ),
+    )
+    schema_hints: bool = Field(
+        False,
+        description=(
+            "Copy schema details the chat template drops (integer, ranges, item enums, "
+            "nested fields) into parameter descriptions (template and native tool modes)."
+        ),
+    )
+    stop_repetition: bool = Field(
+        True,
+        description="Cut a response whose tail is one block repeated over and over.",
+    )
     system_prompt: str | None = None
     stop: list[str] = Field(default_factory=list)
     extra_body: dict[str, Any] = Field(

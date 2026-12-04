@@ -74,6 +74,8 @@ class ResponseAssembler:
         rules += [TagRule(t, "\x00never\x00", Channel.DROP) for t in self.end_tokens]
         start = rules[0] if (self.starts_in_reasoning and self.reasoning_tags) else None
         self._splitter = TagStreamSplitter(rules, start_rule=start)
+        self._rules = rules
+        self._preopened = start is not None  # until content or separated reasoning arrives
         self._known = list(self.known_tools) if self.known_tools is not None else None
         self._text: list[str] = []
         self._reasoning: list[str] = []
@@ -83,10 +85,16 @@ class ResponseAssembler:
     # -- feeding -------------------------------------------------------------
 
     def feed_content(self, text: str) -> list[ProviderEvent]:
+        self._preopened = False
         return self._route(self._splitter.feed(text))
 
     def feed_reasoning(self, text: str) -> list[ProviderEvent]:
         """Reasoning that the server already separated out."""
+        if self._preopened:
+            # The server parses reasoning itself, so the content that follows is the
+            # answer, not the rest of a pre-opened reasoning block.
+            self._splitter = TagStreamSplitter(self._rules)
+            self._preopened = False
         self._reasoning.append(text)
         return [ReasoningDelta(text=text)]
 
@@ -122,6 +130,13 @@ class ResponseAssembler:
                 self._text.append(text)
                 events.append(TextDelta(text=text))
         return events
+
+    def trim(self, channel: str, n: int) -> None:
+        """Drop the last ``n`` characters of the text or reasoning seen so far (used
+        to cut a repetition loop)."""
+        parts = self._text if channel == "text" else self._reasoning
+        joined = "".join(parts)
+        parts[:] = [joined[: max(0, len(joined) - n)]] if n > 0 else parts
 
     # -- finishing -----------------------------------------------------------
 

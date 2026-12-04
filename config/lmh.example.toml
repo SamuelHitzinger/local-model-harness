@@ -11,7 +11,9 @@ parallel_tools = true
 log_level = "WARNING"
 traces = true                                # log every run to <data_dir>/traces/
 # Agent features (override per model with [models.X] agent = { ... }):
-plan = true                                  # update_plan tool + plan reminders
+route = true                                 # ask first whether a request needs tools
+plan = false                                 # update_plan tool + plan reminders
+# vote = 3                                   # majority vote over 3 tool-free answers
 auto_memory = true                           # attach memories/notes to user messages
 summarize = true                             # summarise old turns when context fills
 verify = "off"                               # off | auto (when tools were used) | always
@@ -25,6 +27,37 @@ verify_rounds = 1
 base_url = "http://gpu-box:8600/v1"        # lmh-runner on the GPU box
 api_key_env = "LMH_RUNNER_API_KEY"           # or: api_key = "..."
 timeout = 900
+
+# Hosted Apertus (OpenAI-compatible, vLLM-style: no GBNF grammar, so tool calls use
+# the model's native tool calling or prompting; use tool_mode = "auto").
+# [providers.keera]
+# base_url = "https://gateway.keera.ch/api/v1"        # apertus-v1-5-8b, apertus-v1-5-70b
+# api_key_env = "KEERA_API_KEY"
+# discover = false
+#
+# [providers.cscs]
+# base_url = "https://api.swissai.svc.cscs.ch/v1"     # model ids carry an operator prefix
+# api_key_env = "CSCS_API_KEY"                         # CSCS-Inference/* and RCP-AIaaS/*: 15 req/min
+# discover = false
+#
+# [models.apertus-70b]
+# provider = "keera"
+# model = "apertus-v1-5-70b"
+# preset = "apertus"
+# tool_mode = "native"
+# grammar = false
+# agent = { reason_between_tools = true }   # needs continue_final_message (vLLM)
+#
+# [models.apertus-8b-hosted]
+# provider = "keera"
+# model = "apertus-v1-5-8b"
+# preset = "apertus"
+# tool_mode = "native"
+# grammar = false
+# The 70B decides whether tools are needed and checks answers about given texts.
+# Reasoning between tool calls: MuSiQue +5.4 (8B), +5.5 (70B); needs a server that
+# continues a prefilled assistant message (vLLM continue_final_message).
+# agent = { router_model = "apertus-70b", reason_between_tools = true }
 
 # [providers.ollama]
 # base_url = "http://gpu-box:11434/v1"
@@ -59,7 +92,7 @@ context_window = 32768
 [tools]
 # Omit `enabled` for the defaults. Opt-in extras: write_file, edit_file, shell.
 enabled = [
-  "research", "web_search", "fetch_url", "python", "calculator", "current_datetime",
+  "research", "web_search", "fetch_url", "python",
   "read_file", "list_files", "write_file", "edit_file", "remember", "recall",
 ]
 max_output_chars = 16000

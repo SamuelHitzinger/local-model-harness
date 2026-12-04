@@ -3,16 +3,17 @@ import json
 from fastapi.testclient import TestClient
 
 from lmh.app import Harness
-from lmh.config import Config, HarnessSettings, ProviderConfig
+from lmh.config import Config, HarnessSettings, ProviderConfig, ToolsConfig
 from lmh.server import create_app
 
 
 def make_client(provider, tmp_path):
     h = Harness(
         Config(
-            harness=HarnessSettings(data_dir=tmp_path, workspace=tmp_path / "ws"),
+            harness=HarnessSettings(data_dir=tmp_path, workspace=tmp_path / "ws", route=False),
             providers={"fake": ProviderConfig(base_url="http://x/v1")},
             models={"m": {"model": "qwen3-8b"}},
+            tools=ToolsConfig(enabled=["calculator"]),
         )
     )
     original_start = h.start

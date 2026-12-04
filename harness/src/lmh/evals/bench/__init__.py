@@ -19,16 +19,20 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
-from lmh.evals.bench import bfcl, gsm8k, ifeval, mgsm
+from lmh.evals.bench import bfcl, gsm8k, ifeval, mgsm, musique, squad2
 from lmh.evals.bench.common import BenchCase, BenchError, BenchLoad, final_number, sample
 
-BENCHMARKS: dict[str, ModuleType] = {m.NAME: m for m in (gsm8k, mgsm, ifeval, bfcl)}
+BENCHMARKS: dict[str, ModuleType] = {
+    m.NAME: m for m in (gsm8k, mgsm, ifeval, bfcl, musique, squad2)
+}
 
 SUMMARY = {
     "gsm8k": "grade-school math (EN), final number must match",
     "mgsm": "GSM8K translated (de, fr), final number + answer language",
     "ifeval": "verifiable format/length/keyword instructions, prompt-level strict",
-    "bfcl": "function calling: simple, multiple, irrelevance (AST match)",
+    "bfcl": "function calling: simple, multiple, irrelevance (AST match); opt-in parallel",
+    "musique": "multi-hop QA with a search tool over 20 fixed paragraphs per question",
+    "squad2": "reading comprehension, half unanswerable: grounded answers vs hallucination",
 }
 
 _SPEC = re.compile(r"^(?P<name>[a-z0-9_-]+)(?:\.(?P<subsets>[a-z0-9_,-]+))?(?::(?P<n>\d+))?$")
@@ -88,7 +92,7 @@ def bench_status(data_dir: Path) -> list[dict[str, Any]]:
         out.append(
             {
                 "name": name,
-                "subsets": list(module.SUBSETS),
+                "subsets": [*module.SUBSETS, *getattr(module, "OPTIONAL_SUBSETS", ())],
                 "dataset": module.DATASET,
                 "revision": module.REVISION,
                 "license": module.LICENSE,

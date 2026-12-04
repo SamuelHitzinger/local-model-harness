@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Iterable
+from typing import Any
 
+from lmh.models.schema_hints import describe_fields
 from lmh.protocol.events import ToolFinished
 from lmh.protocol.messages import ToolCall, ToolSpec
 from lmh.tools.base import Tool, ToolArgumentError, ToolContext, ToolResult
@@ -84,7 +86,7 @@ class ToolRegistry:
         try:
             args = tool.validate(call.arguments)
         except ToolArgumentError as e:
-            return ToolResult(f"Error: {e}. Expected schema: {tool.parameters}", True)
+            return ToolResult(f"Error: {e}. {_expected(tool.parameters, e.params)}".strip(), True)
 
         if tool.requires_approval:
             approved = ctx.approve is not None and await ctx.approve(tool.name, args)
@@ -97,3 +99,17 @@ class ToolRegistry:
         except Exception as e:  # tool bugs must not kill the agent loop
             return ToolResult(f"Error: {tool.name} failed: {type(e).__name__}: {e}", True)
         return out if isinstance(out, ToolResult) else ToolResult(str(out))
+
+
+def _expected(schema: dict[str, Any], params: list[str]) -> str:
+    """The expected shape of the offending parameters (all of them if unknown), short
+    enough not to flood a small model's context with the whole JSON schema."""
+    props = schema.get("properties") or {}
+    named = [p for p in params if p in props]
+    try:
+        fields = describe_fields(schema, named or None)
+    except Exception:  # an unusual schema must not turn a tool error into a crash
+        return ""
+    if not fields:
+        return "This tool takes no arguments."
+    return f"Expected: {fields}."

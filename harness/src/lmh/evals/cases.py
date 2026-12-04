@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from lmh.evals.checks import (
     Check,
@@ -48,6 +49,11 @@ class Case:
     # Prepare the isolated workspace / data dir before the run.
     setup: Callable[[Path, Path], None] | None = None
     tags: list[str] = field(default_factory=list)
+    # AgentConfig overrides this case needs (they win over the run's settings).
+    agent: dict[str, Any] = field(default_factory=dict)
+    # Stop once the first step that called tools has run (when only those calls are
+    # graded, e.g. BFCL): saves the follow-up generation.
+    stop_after_calls: bool = False
 
 
 def _write(rel: str, text: str) -> Callable[[Path, Path], None]:

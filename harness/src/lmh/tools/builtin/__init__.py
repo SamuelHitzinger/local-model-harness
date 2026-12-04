@@ -25,7 +25,9 @@ BUILTIN_TOOLS: dict[str, Tool] = {
 }
 
 # Enabled when the config does not list tools explicitly. Shell and file writes
-# are opt-in.
+# are opt-in. calculator and current_datetime are opt-in too: the date is in the
+# system prompt, and an offered calculator made Apertus 8B stop reasoning through
+# math problems (it calls it instead, and gets them wrong more often).
 DEFAULT_TOOLS = [
     "research",
     "web_search",
@@ -33,8 +35,6 @@ DEFAULT_TOOLS = [
     "python",
     "read_file",
     "list_files",
-    "calculator",
-    "current_datetime",
     "remember",
     "recall",
 ]

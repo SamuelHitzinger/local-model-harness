@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import random
@@ -10,11 +11,12 @@ import statistics
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from lmh.agent.vote import VOTE_SEED_STEP, answer_key, majority
 from lmh.app import Harness
 from lmh.evals.cases import Case
 from lmh.memory import MemoryStore
@@ -22,6 +24,7 @@ from lmh.models.profile import Sampling
 from lmh.protocol.events import (
     ErrorEvent,
     StepStart,
+    TextDelta,
     ToolFinished,
     ToolStarted,
     TurnComplete,
@@ -31,6 +34,7 @@ from lmh.protocol.events import (
 from lmh.protocol.messages import Message
 
 DEV_SUITE = "dev"  # our own cases: tuned on, so not evidence of generalisation
+HELD_OUT = "held-out"  # report row: every suite except dev
 _MAX_ARG_CHARS = 2000
 
 
@@ -47,6 +51,10 @@ class Run:
     data_dir: Path
     revised: bool = False
     failed: list[str] = field(default_factory=list)
+    # With verification: the first draft the verifier sent back, and whether that draft
+    # would have passed (so one run measures verify against no verify).
+    draft: str | None = None
+    draft_passed: bool | None = None
     # Every tool call: {"name", "arguments", "step"} (long strings clipped).
     calls: list[dict[str, Any]] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
@@ -76,6 +84,11 @@ class CaseResult:
     gen_ms: float = 0.0
     requests: int = 0
     calls: list[dict[str, Any]] = field(default_factory=list)
+    draft_passed: bool | None = None  # revised cases: did the first draft pass?
+    draft: str | None = None
+    # With voting: did each sample pass on its own, and the winning answer's vote share.
+    votes: list[bool] | None = None
+    vote_share: float | None = None
 
 
 _RESULT_FIELDS = {f.name for f in fields(CaseResult)}
@@ -178,9 +191,13 @@ async def run_case(
         if case.setup:
             case.setup(workspace, data_dir)
         agent = h.agent(
-            model, tools=case.tools, max_steps=case.max_steps, source="eval", **agent_overrides
-        )
+            model, tools=case.tools, max_steps=case.max_steps, source="eval",
+            fresh_client=True, **{**agent_overrides, **case.agent},
+        )  # fmt: skip
         stubs = getattr(case, "stub_tools", None) or []
+        # stop_after_calls waits for calls to these (the benchmark's own tools, not
+        # e.g. the harness's planning tool); without stubs, any call counts.
+        graded = {t.name for t in stubs} or _AnyName()
         if stubs:  # benchmark-provided tools for this case only (e.g. BFCL functions)
             registry = agent.tools.subset(agent.tools.names())
             for t in stubs:
@@ -195,40 +212,67 @@ async def run_case(
 
         tools: list[str] = []
         calls: list[dict[str, Any]] = []
+        partial: list[str] = []  # text of the step in progress (shown on timeout)
         errors = 0
         answer, steps, error, revised = "", 0, None, False
+        draft: str | None = None
+        draft_passed: bool | None = None
         usage: Usage | None = None
         step = 0
         t0 = time.monotonic()
 
         async def consume() -> None:
-            nonlocal errors, answer, steps, error, revised, usage, step
-            async for ev in agent.run([Message.user(case.prompt)], sampling=sampling):
-                if isinstance(ev, StepStart):
-                    step = ev.step
-                elif isinstance(ev, ToolStarted):
-                    tools.append(ev.call.name)
-                    calls.append(
-                        {
-                            "name": ev.call.name,
-                            "arguments": _clip(ev.call.arguments),
-                            "step": step,
-                            **({"parse_error": ev.call.parse_error} if ev.call.parse_error else {}),
-                        }
-                    )
-                elif isinstance(ev, ToolFinished):
-                    errors += ev.is_error
-                elif isinstance(ev, Verification):
-                    revised = revised or not ev.ok
-                elif isinstance(ev, TurnComplete):
-                    answer, steps, usage = ev.message.content, ev.steps, ev.usage
-                elif isinstance(ev, ErrorEvent):
-                    error = ev.message
+            run = agent.run([Message.user(case.prompt)], sampling=sampling)
+            async with contextlib.aclosing(run):
+                async for ev in run:
+                    if not on_event(ev):
+                        return
+
+        def on_event(ev: Any) -> bool:
+            """Record one event; False = stop the run here."""
+            nonlocal errors, answer, steps, error, revised, usage, step, draft, draft_passed
+            if isinstance(ev, StepStart):
+                if case.stop_after_calls and any(c["name"] in graded for c in calls):
+                    steps = step  # the graded step is done: skip the follow-up
+                    return False
+                step = ev.step
+                partial.clear()
+            elif isinstance(ev, TextDelta):
+                partial.append(ev.text)
+            elif isinstance(ev, ToolStarted):
+                tools.append(ev.call.name)
+                calls.append(
+                    {
+                        "name": ev.call.name,
+                        "arguments": ev.call.arguments,  # clipped only when saved
+                        "step": step,
+                        **({"parse_error": ev.call.parse_error} if ev.call.parse_error else {}),
+                    }
+                )
+            elif isinstance(ev, ToolFinished):
+                errors += ev.is_error
+            elif isinstance(ev, Verification):
+                revised = revised or not ev.ok
+                if not ev.ok and draft is None:
+                    # Grade the draft now, against the workspace and calls as they are
+                    # before the revision changes anything.
+                    draft = ev.draft
+                    as_draft = Run(
+                        draft, list(tools), errors, step, None, time.monotonic() - t0, 0,
+                        workspace, data_dir, calls=[dict(c) for c in calls],
+                    )  # fmt: skip
+                    draft_passed = all(_safe_check(check, as_draft) for _, check in case.checks)
+            elif isinstance(ev, TurnComplete):
+                answer, steps, usage = ev.message.content, ev.steps, ev.usage
+            elif isinstance(ev, ErrorEvent):
+                error = ev.message
+            return True
 
         try:
             await asyncio.wait_for(consume(), timeout)
         except TimeoutError:
             error = f"timed out after {timeout:.0f}s"
+            answer = answer or "".join(partial)[-_MAX_ARG_CHARS:]  # diagnostics only
         if usage is None:  # no TurnComplete (error / timeout): what was spent so far
             usage = getattr(agent, "_usage", None) or Usage()
             steps = steps or step
@@ -238,9 +282,15 @@ async def run_case(
         )  # fmt: skip
         # Checks may inspect files, so evaluate before the temp dir disappears.
         run.failed = [label for label, check in case.checks if not _safe_check(check, run)]
+        run.draft, run.draft_passed = draft, draft_passed
         if error:
             run.failed.insert(0, "error")
         return run
+
+
+class _AnyName:
+    def __contains__(self, name: object) -> bool:
+        return True
 
 
 def _safe_check(check: Callable[[Run], bool], run: Run) -> bool:
@@ -267,13 +317,19 @@ async def run_suite(
     extra_settings: dict[str, Any] | None = None,
     on_result: Callable[[CaseResult], Awaitable[None] | None] | None = None,
     concurrency: int = 1,
+    case_vote: int = 1,
     **agent_overrides: Any,
 ) -> SuiteResult:
     """Run every case ``repeat`` times. Repeat ``r`` uses sampling seed ``seed + r``
     (None: the server picks) and, with ``shuffle``, its own seeded case order, so
     slow drift (thermal throttling, cache state, other load) doesn't always hit the
     same cases. ``concurrency`` cases run at once (for servers with parallel slots);
-    results keep the case order, ``on_result`` sees them as they finish."""
+    results keep the case order, ``on_result`` sees them as they finish.
+
+    ``case_vote`` > 1 samples every case that many times (sample ``i`` with seed
+    ``seed + i * VOTE_SEED_STEP``, so sample 0 is the unvoted run) and keeps the
+    majority answer (:mod:`lmh.agent.vote`). Samples take parallel slots like cases;
+    the result has the summed token usage and each sample's own pass/fail."""
     profile = h.profile(model)
     settings = {
         "profile": profile.model_dump(mode="json"),
@@ -283,14 +339,33 @@ async def run_suite(
         "seed": seed,
         "repeat": repeat,
         "shuffle": shuffle,
+        "vote": case_vote,
         **(extra_settings or {}),
     }
     suite = SuiteResult(model, label, datetime.now(UTC).isoformat(timespec="seconds"), settings)
     slots = asyncio.Semaphore(max(1, concurrency))
 
-    async def one(case: Case, r: int, s: int | None) -> CaseResult:
+    async def sample(case: Case, s: int | None) -> Run:
         async with slots:  # the per-case timeout starts once a slot is free
-            run = await run_case(h, model, case, timeout=timeout, seed=s, **agent_overrides)
+            return await run_case(h, model, case, timeout=timeout, seed=s, **agent_overrides)
+
+    async def one(case: Case, r: int, s: int | None) -> CaseResult:
+        votes, share = None, None
+        if case_vote <= 1:
+            run = await sample(case, s)
+        else:
+            seeds = [None if s is None else s + i * VOTE_SEED_STEP for i in range(case_vote)]
+            runs = await asyncio.gather(*(sample(case, si) for si in seeds))
+            keys = [None if x.error else answer_key(x.answer, x.calls) for x in runs]
+            win = majority(keys)
+            run = replace(
+                runs[win],
+                seconds=max(x.seconds for x in runs),
+                completion_tokens=sum(x.completion_tokens for x in runs),
+                usage=sum((x.usage for x in runs), Usage()),
+            )
+            votes = [not x.failed for x in runs]
+            share = keys.count(keys[win]) / case_vote if keys[win] is not None else 1 / case_vote
         u = run.usage
         result = CaseResult(
             case.name, case.category, not run.failed, run.failed, run.answer, run.tools_called,
@@ -299,7 +374,8 @@ async def run_suite(
             suite=getattr(case, "suite", "") or DEV_SUITE, repeat=r, seed=s,
             prompt_tokens=u.prompt_tokens, cached_tokens=u.cached_tokens,
             prompt_ms=round(u.prompt_ms, 1), gen_ms=round(u.gen_ms, 1), requests=u.requests,
-            calls=run.calls,
+            calls=[{**c, "arguments": _clip(c["arguments"])} for c in run.calls],
+            draft_passed=run.draft_passed, draft=run.draft, votes=votes, vote_share=share,
         )  # fmt: skip
         if on_result:
             maybe = on_result(result)
@@ -336,6 +412,11 @@ def compare(a: SuiteResult, b: SuiteResult) -> list[tuple[str, str, str, str]]:
     return rows
 
 
+def _needs_workspace(label: str) -> bool:
+    """Checks that inspect the (deleted) workspace or memory: can't be re-run later."""
+    return label.startswith(("memory has", "notes/", "app.toml")) or " contains " in label
+
+
 def regrade(suite: SuiteResult, cases: list[Case]) -> int:
     """Re-apply the current checks to saved answers; returns how many results changed.
     Checks that inspect the (deleted) workspace keep their original outcome."""
@@ -352,7 +433,7 @@ def regrade(suite: SuiteResult, cases: list[Case]) -> int:
         )  # fmt: skip
         failed = ["error"] if r.error else []
         for label, check in case.checks:
-            if label.startswith(("memory has", "notes/", "app.toml")) or " contains " in label:
+            if _needs_workspace(label):
                 ok = label not in r.failed_checks
             else:
                 ok = _safe_check(check, run)
@@ -361,6 +442,9 @@ def regrade(suite: SuiteResult, cases: list[Case]) -> int:
         if failed != r.failed_checks:
             changed += 1
             r.failed_checks, r.passed = failed, not failed
+        if r.draft is not None and not any(_needs_workspace(label) for label, _ in case.checks):
+            as_draft = replace(run, answer=r.draft, error=None)  # (calls: the final run's)
+            r.draft_passed = all(_safe_check(check, as_draft) for _, check in case.checks)
     return changed
 
 
@@ -466,6 +550,9 @@ def paired_report(
     pool_b = [kb[k] for k in keys] if keys else b.results
     suites = sorted({r.suite for r in pool_a + pool_b}, key=lambda s: (s != DEV_SUITE, s))
     names = [*suites, "all"] if len(suites) > 1 else suites
+    if DEV_SUITE in suites and len(suites) > 2:
+        # Benchmarks only: the dev cases were written while building the harness.
+        names.insert(-1, HELD_OUT)
     warnings = []
     for run, table in (("A", ka), ("B", kb)):
         source = a if run == "A" else b
@@ -496,6 +583,8 @@ def paired_report(
         warnings.append(f"different benchmark samples: {bench_a} vs {bench_b}")
 
     def in_suite(r: CaseResult, suite: str) -> bool:
+        if suite == HELD_OUT:
+            return r.suite != DEV_SUITE
         return suite == "all" or r.suite == suite
 
     rows = []
@@ -526,3 +615,41 @@ def paired_report(
         for tag, pool in (("a", pool_a), ("b", pool_b))
     }
     return {"suites": rows, "efficiency": eff, "warnings": warnings}
+
+
+def revision_effect(results: list[CaseResult]) -> dict[str, int] | None:
+    """What verification changed: of the revised answers, how many drafts failed and
+    were fixed, passed and were broken, or stayed the same. None without revisions."""
+    revised = [r for r in results if r.draft_passed is not None]
+    if not revised:
+        return None
+    fixed = sum(r.passed and not r.draft_passed for r in revised)
+    broke = sum(r.draft_passed and not r.passed for r in revised)
+    return {
+        "revised": len(revised),
+        "fixed": fixed,
+        "broke": broke,
+        "same": len(revised) - fixed - broke,
+        "passed": sum(r.passed for r in results),
+        "passed_without": sum(r.passed for r in results) - fixed + broke,
+        "n": len(results),
+    }
+
+
+def vote_effect(results: list[CaseResult]) -> dict[str, Any] | None:
+    """Voting against its own samples: pass rate of the voted answers, of sample 0 alone
+    (the same as an unvoted run with this seed), the mean over samples and the oracle
+    (any sample passed). None for unvoted results."""
+    voted = [r for r in results if r.votes]
+    if not voted:
+        return None
+    n = len(voted)
+    return {
+        "n": n,
+        "samples": len(voted[0].votes or []),
+        "voted": sum(r.passed for r in voted) / n,
+        "first": sum(bool(r.votes and r.votes[0]) for r in voted) / n,
+        "mean": sum(sum(r.votes or []) / len(r.votes or [1]) for r in voted) / n,
+        "oracle": sum(any(r.votes or []) for r in voted) / n,
+        "unanimous": sum((r.vote_share or 0) == 1 for r in voted) / n,
+    }

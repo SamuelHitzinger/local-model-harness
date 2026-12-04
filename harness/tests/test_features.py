@@ -1,8 +1,10 @@
 """Grammar, retrieval, research, memory, planning, compaction, verification, traces."""
 
+import contextlib
 import itertools
 import json
 from pathlib import Path
+from typing import Literal
 
 import httpx
 
@@ -15,7 +17,7 @@ from lmh.evals.runner import Run
 from lmh.memory import MemoryStore
 from lmh.models.client import ModelClient
 from lmh.models.grammar import GrammarBuilder, json_grammar, tool_call_grammar
-from lmh.protocol.events import TurnComplete
+from lmh.protocol.events import ToolFinished, TurnComplete
 from lmh.protocol.messages import Message, ToolSpec
 from lmh.providers.base import ProviderError
 from lmh.retrieval import BM25, Ranker, chunk_text
@@ -176,7 +178,9 @@ async def test_agent_attaches_memories(scripted, tmp_path):
 # -- planning ------------------------------------------------------------------
 
 
-def make_agent(provider, tmp_path, *, memory=None, model="qwen3-8b", **cfg) -> Agent:
+def make_agent(
+    provider, tmp_path, *, memory=None, model="qwen3-8b", no_tools=False, **cfg
+) -> Agent:
     from lmh.tools.base import tool
 
     @tool
@@ -187,7 +191,7 @@ def make_agent(provider, tmp_path, *, memory=None, model="qwen3-8b", **cfg) -> A
     profile = build_profile("m", {"provider": "fake", "model": model})
     return Agent(
         ModelClient(profile, provider),
-        ToolRegistry([add]),
+        ToolRegistry([] if no_tools else [add]),
         ctx(tmp_path),
         AgentConfig(max_steps=6, **cfg),
         memory=memory,
@@ -600,3 +604,388 @@ async def test_request_dump(tmp_path, monkeypatch):
     assert rec["request"]["grammar"] == "root ::= x" and rec["request"]["stream"] is True
     assert rec["response"]["content"] == "Hi<|assistant_end|>"
     assert rec["response"]["finish_reason"] == "stop"
+
+
+def test_repetition_guard_flags_loops_not_normal_text():
+    from lmh.parsing.repetition import RepetitionGuard
+
+    def run(text: str) -> RepetitionGuard:
+        g = RepetitionGuard()
+        for i in range(0, len(text), 5):
+            if g.feed(text[i : i + 5]):
+                break
+        return g
+
+    loop = run("Answer: " + "it is a reminder that the answer is here. " * 60)
+    assert loop.unit is not None and len(loop.unit) == len(
+        "it is a reminder that the answer is here. "
+    )
+    assert loop.excess_chars > 1000
+    assert run("y " * 1000).unit is not None
+    # Ordinary structured output: tables, code, numbered lists, separators.
+    table = "".join(f"| {i} | item {i} | {i * 3.5} |\n" for i in range(200))
+    code = "".join(f"x{i} = compute({i})\nprint(x{i})\n" for i in range(150))
+    assert run(table).unit is None and run(code).unit is None
+    assert run("=" * 300).unit is None and run("=" * 3000).unit is not None  # long = stuck
+    assert run("chorus line one\n" * 3).unit is None  # a few repeats are fine
+
+
+async def test_client_cuts_a_repetition_loop_and_closes_the_stream(scripted):
+    closed = []
+
+    class Looping(type(scripted([]))):
+        async def stream_chat(self, payload):
+            self.payloads.append(payload)
+            try:
+                yield RawDelta(content="The answer is 4. ")
+                for _ in range(10_000):
+                    yield RawDelta(content="and then again, ")
+            finally:
+                closed.append(True)
+
+    from lmh.providers.base import RawDelta
+
+    client = ModelClient(build_profile("q", {"provider": "x", "model": "qwen3-8b"}), Looping([]))
+    events = [ev async for ev in client.stream([Message.user("2+2?")])]
+    done = events[-1]
+    assert done.finish_reason == "repetition" and closed == [True]
+    assert done.message.content.startswith("The answer is 4.")
+    assert done.message.content.count("and then again") <= 3
+    assert client.provider.payloads[0]["max_tokens"] == 8192
+
+
+async def test_trace_keeps_partial_output_on_timeout(scripted, tmp_path):
+    import asyncio
+
+    from lmh.providers.base import RawDelta
+
+    class Hangs(type(scripted([]))):
+        async def stream_chat(self, payload):
+            yield RawDelta(content="Working on the first part")
+            await asyncio.sleep(10)
+
+    agent = make_agent(Hangs([]), tmp_path, plan=False)
+    agent.tracer = TraceWriter(tmp_path / "traces")
+
+    async def consume():
+        async for _ in agent.run([Message.user("long task")]):
+            pass
+
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(consume(), 0.2)
+    record = json.loads(next((tmp_path / "traces").glob("*.jsonl")).read_text().splitlines()[0])
+    assert record["partial"]["text"] == "Working on the first part"
+    assert record["partial"]["step"] == 1 and "incomplete" in record["error"]
+
+
+def test_schema_hints_add_what_templates_drop():
+    from lmh.models.schema_hints import hinted_parameters
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "years": {"type": "integer", "description": "Number of years", "minimum": 1},
+            "services": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["Guitar Lessons", "Violin Lessons"]},
+                "description": "Lessons offered.",
+            },
+            "opts": {
+                "type": "object",
+                "properties": {"a": {"type": "boolean", "description": "flag a"}},
+                "required": ["a"],
+            },
+            "rate": {"type": "number", "format": "float", "description": "Rate"},
+        },
+    }
+    h = hinted_parameters(schema)["properties"]
+    assert h["years"]["description"] == "Number of years. Integer. Range: >= 1."
+    assert 'Allowed values: "Guitar Lessons", "Violin Lessons".' in h["services"]["description"]
+    assert h["opts"]["description"] == "Fields: a (boolean; flag a)."
+    assert h["rate"]["description"] == "Rate"  # float format adds nothing new
+    assert schema["properties"]["years"]["description"] == "Number of years"  # copy only
+
+    profile = build_profile("a", {"provider": "x", "model": "apertus-8b", "schema_hints": True})
+    payload = ModelClient(profile, None).build_payload([Message.user("hi")], tools=[SPEC])
+    rendered = payload["chat_template_kwargs"]["tools"][0]["function"]["parameters"]
+    assert rendered["properties"]["n"]["description"].endswith("Integer.")
+    assert '"\\"fast\\"" | "\\"deep\\""' in payload["grammar"]  # grammar unchanged
+
+
+# -- object grammar ----------------------------------------------------------------
+
+
+def test_object_grammar_keys_once_in_declared_order():
+    from gbnf import accepts
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "string"},
+            "b": {"type": "integer"},
+            "c": {"enum": ["x", "y"]},
+            "d": {"type": "boolean"},
+        },
+        "required": ["b"],
+    }
+    g = json_grammar(schema)
+    for ok in ['{"b": 1}', '{"a": "s", "b": 1}', '{"a":"s","b":1,"c":"x","d":true}',
+               '{"b": -2, "d": false}']:  # fmt: skip
+        assert accepts(g, ok), ok
+    for bad in ['{}', '{"a": "s"}', '{"b": 1, "b": 2}', '{"b": 1, "c": "x", "c": "y"}',
+                '{"b": 1, "e": 1}', '{"b": "1"}', '{"b": 1, "c": "z"}']:  # fmt: skip
+        assert not accepts(g, bad), bad
+    only_optional = json_grammar({"type": "object", "properties": {"a": {"type": "string"},
+                                                                   "c": {"type": "integer"}}})  # fmt: skip
+    for ok in ["{}", '{"a": "s"}', '{"c": 3}', '{"a": "s", "c": 3}']:
+        assert accepts(only_optional, ok), ok
+    assert not accepts(only_optional, '{"a": "s", "a": "t"}')
+    assert not accepts(only_optional, '{"a": "s",}')
+
+
+def test_tool_call_grammar_accepts_a_call():
+    from gbnf import accepts
+
+    g = tool_call_grammar([SPEC], "hermes")
+    args = {k: _example(v) for k, v in SPEC.parameters["properties"].items()
+            if k in SPEC.parameters.get("required", [])}  # fmt: skip
+    call = "<tool_call>" + json.dumps({"name": SPEC.name, "arguments": args}) + "</tool_call>"
+    assert accepts(g, call)
+
+
+def _example(prop: dict) -> object:
+    if "enum" in prop:
+        return prop["enum"][0]
+    return {"integer": 1, "number": 1.5, "boolean": True, "array": []}.get(prop.get("type"), "x")
+
+
+async def test_argument_errors_name_only_the_bad_parameter(tmp_path):
+    import httpx
+
+    from lmh.protocol.messages import ToolCall
+    from lmh.tools.base import ToolContext, tool
+    from lmh.tools.registry import ToolRegistry
+
+    @tool
+    def book(city: str, nights: int, room: Literal["single", "double"] = "single",
+             note: str = "") -> str:  # fmt: skip
+        """Book a hotel."""
+        return "ok"
+
+    reg = ToolRegistry([book])
+    async with httpx.AsyncClient() as http:
+        ctx = ToolContext(workspace=tmp_path, data_dir=tmp_path, http=http)
+        res = await reg.execute(
+            ToolCall(id="1", name="book", arguments={"city": "Bern", "nights": "two"}), ctx
+        )
+    assert res.is_error
+    assert "nights" in res.output and "'two'" in res.output and "integer" in res.output
+    # Only the offending parameter is described, not the whole JSON schema.
+    assert "city" not in res.output.split("Expected:")[1] and "properties" not in res.output
+
+
+def test_schema_summaries_exclusive_bounds_and_type_lists():
+    from lmh.models.schema_hints import describe_fields, hinted_parameters
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "rate": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+            "n": {"type": "integer", "minimum": 1, "maximum": 10},
+            "tag": {"type": ["string", "null"]},
+        },
+        "required": ["rate"],
+    }
+    desc = hinted_parameters(schema)["properties"]["rate"]["description"]
+    assert "> 0 and <= 1" in desc and ">= 0" not in desc
+    assert "1 to 10" in hinted_parameters(schema)["properties"]["n"]["description"]
+    assert "tag (string or null, optional)" in describe_fields(schema)
+
+
+def test_repetition_guard_long_unit_at_three_repeats():
+    from lmh.parsing.repetition import RepetitionGuard
+
+    para = "".join(chr(97 + (i * 7) % 26) for i in range(399)) + " "  # 400 chars
+    g = RepetitionGuard()
+    fired_at = next(
+        (n for n in range(1, 6) if any(g.feed(para[i : i + 50]) for i in range(0, 400, 50))),
+        None,
+    )
+    assert fired_at == 3 and len(g.unit) == 400
+
+
+async def test_agent_vote_keeps_the_majority_answer(scripted, tmp_path):
+    p = scripted(["So it is 41.", "The answer is 42.", "42"])
+    agent = make_agent(p, tmp_path, vote=3, plan=False)
+    events = [ev async for ev in agent.run([Message.user("6*7?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content in ("The answer is 42.", "42")
+    assert len(p.payloads) == 3 and done.usage.requests == 3
+    # Samples 2 and 3 can't call tools (text-only) but keep the same prompt.
+    assert all(pl["messages"] == p.payloads[0]["messages"] for pl in p.payloads)
+
+
+async def test_agent_vote_skipped_after_tool_use(scripted, tmp_path):
+    call = '<tool_call>{"name": "add", "arguments": {"a": 2, "b": 3}}</tool_call>'
+    p = scripted([call, "5"])
+    agent = make_agent(p, tmp_path, vote=3, plan=False)
+    events = [ev async for ev in agent.run([Message.user("2+3?")])]
+    assert next(e for e in events if isinstance(e, TurnComplete)).message.content == "5"
+    assert len(p.payloads) == 2  # no extra samples: tools have side effects
+
+
+async def test_route_no_answers_without_tools(scripted, tmp_path):
+    p = scripted(["no", "It is 5."])
+    agent = make_agent(p, tmp_path, route=True, plan=False)
+    events = [ev async for ev in agent.run([Message.user("2+3?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content == "It is 5." and done.usage.requests == 2
+    assert "add" in p.payloads[0]["messages"][-1]["content"]  # the tools are listed
+    assert "tools" not in p.payloads[1] and "add" not in json.dumps(p.payloads[1]["messages"])
+
+
+async def test_route_yes_or_unclear_keeps_tools(scripted, tmp_path):
+    for verdict in ("Yes.", "maybe"):
+        p = scripted([verdict, "It is 5."])
+        agent = make_agent(p, tmp_path, route=True, plan=False)
+        [ev async for ev in agent.run([Message.user("2+3?")])]
+        assert "add" in json.dumps(p.payloads[1])
+
+
+def test_route_parse_answer():
+    from lmh.agent.route import parse_answer
+
+    assert parse_answer("No") is False and parse_answer("yes.") is True
+    assert parse_answer("Nein") is False and parse_answer("") is None
+    assert parse_answer("nothing") is None  # whole words only
+
+
+async def test_deliberate_only_without_tools(scripted, tmp_path):
+    p = scripted(["no", "It is 5.", "English", "English"])
+    agent = make_agent(p, tmp_path, route=True, deliberate=True, plan=False)
+    [ev async for ev in agent.run([Message.user("2+3?")])]
+    assert p.payloads[0]["chat_template_kwargs"]["enable_thinking"] is False  # the router
+    assert p.payloads[1]["chat_template_kwargs"]["enable_thinking"] is True
+    p = scripted(["yes", "It is 5."])
+    agent = make_agent(p, tmp_path, route=True, deliberate=True, plan=False)
+    [ev async for ev in agent.run([Message.user("2+3?")])]
+    assert "enable_thinking" not in p.payloads[1].get("chat_template_kwargs", {})
+
+
+async def test_deliberated_answer_translated_to_the_users_language(scripted, tmp_path):
+    # router, answer, expected language, written language, translation
+    answer = "Two plus three makes five, so the answer is 5."
+    p = scripted(["no", answer, "German", "English", "Zwei plus drei ergibt fünf, also 5."])
+    agent = make_agent(p, tmp_path, route=True, deliberate=True, plan=False)
+    events = [ev async for ev in agent.run([Message.user("Was ist 2+3?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content.startswith("Zwei") and done.usage.requests == 5
+    assert "into German" in p.payloads[4]["messages"][-1]["content"]
+
+
+def test_language_reply_must_name_a_language():
+    from lmh.agent.language import _language
+
+    assert _language("German.") == "german" and _language("<request> Name a") is None
+
+
+async def test_empty_deliberation_answers_again_without_it(scripted, tmp_path):
+    p = scripted(["no", "", "It is 5."])
+    agent = make_agent(p, tmp_path, route=True, deliberate=True, plan=False)
+    events = [ev async for ev in agent.run([Message.user("2+3?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content == "It is 5."
+    assert p.payloads[2]["chat_template_kwargs"]["enable_thinking"] is False
+
+
+def test_route_needs_a_one_word_verdict():
+    from lmh.agent.route import parse_answer
+
+    assert parse_answer("No idea.") is None and parse_answer(" no.") is False
+
+
+async def test_route_error_keeps_tools(scripted, tmp_path):
+    from lmh.agent.route import needs_tools
+
+    class Broken:
+        async def stream(self, *a, **k):
+            raise AttributeError("bad SSE chunk")
+            yield  # pragma: no cover
+
+    use, _ = await needs_tools(Broken(), "hi", [], None)
+    assert use is True
+
+
+def test_apertus_shorthand_with_string_arguments():
+    from lmh.parsing.toolcalls import normalize_call
+
+    call = normalize_call({"calculator": '{"expression": "6*7"}'}, known=["calculator"])
+    assert call is not None and call.arguments == {"expression": "6*7"}
+
+
+async def test_reason_with_tools_prefills_the_reasoning_block(scripted, tmp_path):
+    p = scripted(
+        [
+            'I need the sum.</think><tool_call>{"name": "add", "arguments": {"a": 2, "b": 3}}</tool_call>',
+            "The tool says 5.</think>5",
+        ]
+    )
+    agent = make_agent(p, tmp_path, reason_with_tools=True, plan=False)
+    events = [ev async for ev in agent.run([Message.user("2+3?")])]
+    first = p.payloads[0]
+    assert first["messages"][-1] == {"role": "assistant", "content": "<think>"}
+    assert first["continue_final_message"] is True and first["add_generation_prompt"] is False
+    assert first["chat_template_kwargs"]["enable_thinking"] is True
+    assert any(isinstance(e, ToolFinished) for e in events)
+    assert next(e for e in events if isinstance(e, TurnComplete)).message.content == "5"
+
+
+async def test_reason_over_results_rewrites_the_final_answer(scripted, tmp_path):
+    call = '<tool_call>{"name": "add", "arguments": {"a": 2, "b": 3}}</tool_call>'
+    p = scripted(
+        [call, "5", "The sum of 2 and 3 is 5, as the tool returned.", "English", "English"]
+    )
+    agent = make_agent(p, tmp_path, reason_over_results=True, plan=False)
+    events = [ev async for ev in agent.run([Message.user("What is 2+3?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content.startswith("The sum")
+    assert "tools" not in p.payloads[2] and p.payloads[2]["chat_template_kwargs"]["enable_thinking"]
+
+
+async def test_ground_rewrites_an_answer_the_text_does_not_hold(scripted, tmp_path):
+    p = scripted(["Paris", "yes", "no", "unanswerable"])
+    agent = make_agent(p, tmp_path, ground=True, plan=False, no_tools=True)
+    events = [ev async for ev in agent.run([Message.user("Text: Lyon is big.\n\nQ: capital?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content == "unanswerable"
+    assert "may not contain the answer" in p.payloads[3]["messages"][-1]["content"]
+
+
+async def test_ground_keeps_an_answer_the_text_holds(scripted, tmp_path):
+    p = scripted(["Lyon", "yes", "yes"])
+    agent = make_agent(p, tmp_path, ground=True, plan=False, no_tools=True)
+    events = [ev async for ev in agent.run([Message.user("Text: Lyon is big.\n\nQ: big city?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content == "Lyon" and len(p.payloads) == 3
+
+
+async def test_reason_between_tools_prefills_only_after_a_tool_result(scripted, tmp_path):
+    call = '<tool_call>{"name": "add", "arguments": {"a": 2, "b": 3}}</tool_call>'
+    p = scripted([call, "Got 5.</think>The sum is 5."])
+    agent = make_agent(p, tmp_path, reason_between_tools=True, plan=False)
+    events = [ev async for ev in agent.run([Message.user("What is 2+3?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content == "The sum is 5."
+    assert not p.payloads[0].get("continue_final_message")
+    assert p.payloads[1].get("continue_final_message")
+
+
+async def test_reason_between_tools_retries_a_step_whose_reasoning_never_closed(scripted, tmp_path):
+    call = '<tool_call>{"name": "add", "arguments": {"a": 2, "b": 3}}</tool_call>'
+    p = scripted([call, "still thinking about it", "The sum is 5."])
+    agent = make_agent(p, tmp_path, reason_between_tools=True, plan=False)
+    events = [ev async for ev in agent.run([Message.user("What is 2+3?")])]
+    done = next(e for e in events if isinstance(e, TurnComplete))
+    assert done.message.content == "The sum is 5."
+    assert p.payloads[1].get("continue_final_message")
+    assert not p.payloads[2].get("continue_final_message")

@@ -140,3 +140,24 @@ def test_apertus_special_tokens_split_and_end_token_dropped():
     assert "".join(e.text for e in events if e.type == "text") == "No"
     assert events[-1].message.reasoning == "17*23=391"
     assert events[-1].message.content == "No"
+
+
+def _final(asm):
+    return next(e for e in asm.finish() if getattr(e, "message", None) is not None).message
+
+
+def test_preopened_reasoning_with_server_separated_reasoning():
+    # Prefilled reasoning block, but the server returns reasoning in its own field:
+    # the content that follows is the answer.
+    asm = ResponseAssembler(reasoning_tags=[("<think>", "</think>")], starts_in_reasoning=True)
+    asm.feed_reasoning("let me think")
+    asm.feed_content("The answer is 5.")
+    msg = _final(asm)
+    assert msg.content == "The answer is 5." and msg.reasoning == "let me think"
+
+
+def test_preopened_reasoning_in_content_still_splits():
+    asm = ResponseAssembler(reasoning_tags=[("<think>", "</think>")], starts_in_reasoning=True)
+    asm.feed_content("let me think</think>The answer is 5.")
+    msg = _final(asm)
+    assert msg.content == "The answer is 5." and msg.reasoning == "let me think"

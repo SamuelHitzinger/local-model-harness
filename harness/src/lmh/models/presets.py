@@ -25,6 +25,14 @@ PRESETS: dict[str, dict[str, Any]] = {
         "reasoning_tags": [("<|inner_prefix|>", "<|inner_suffix|>"), ("<think>", "</think>")],
         "stop": ["<|tools_suffix|>", "<|tool_output_start|>"],
         "sampling": {"temperature": 0.8, "top_p": 0.9},
+        # Keep the template's own system prompt ("You are Apertus ... Current date"): any
+        # harness instructions in its place scored worse (Keera, Dec 2026: BFCL 66.4 vs
+        # 76.7 with tool-use rules; GSM8K/IFEval lower with the base prompt).
+        # Deliberate (enable_thinking) when answering without tools: GSM8K 84.2 -> 90.8 on
+        # the plain model; it reasons in English, so lmh.agent.language keeps the reply
+        # in the user's language. Grounding check (lmh.agent.ground): SQuAD 2.0 held-out
+        # 65.0 -> 69.8 (8B), 64.8 -> 74.5 (70B) vs plain, no change on GSM8K/IFEval/MGSM.
+        "agent": {"default_system_prompt": False, "deliberate": True, "ground": True},
     },
     "qwen3": {
         "reasoning_tags": [("<think>", "</think>")],

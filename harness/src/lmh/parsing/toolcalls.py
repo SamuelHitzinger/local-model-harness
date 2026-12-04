@@ -55,6 +55,8 @@ def normalize_call(obj: Any, known: Iterable[str] | None = None) -> ToolCall | N
         ((key, val),) = obj.items()
         if isinstance(val, dict) and (known_set is None or key in known_set):
             return _make_call(key, val)
+        if isinstance(val, str) and known_set is not None and key in known_set:
+            return _make_call(key, val)  # double-encoded: {"tool": "{\"arg\": 1}"}
     return None
 
 
@@ -65,6 +67,8 @@ def _make_call(name: str, raw: Any, call_id: Any = None) -> ToolCall:
         if raw.strip():
             try:
                 args = loads_lenient(raw)
+                if isinstance(args, str) and args.strip().startswith("{"):
+                    args = loads_lenient(args)  # double-encoded: "{\"code\": ...}"
             except ValueError as e:
                 args, error = {}, str(e)
         else:

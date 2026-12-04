@@ -52,15 +52,24 @@ uv run lmh eval run -m apertus-8b   # benchmark a model (see "Evals")
 
 | Feature | What it does | Config |
 |---|---|---|
+| Tool routing | Before a turn, one short yes/no request asks whether the request needs the tools at all. If not, the model answers exactly as it would without the harness (no tools in the prompt): offered tools, small models call python for word problems and *some* function for requests none fits. A larger model can make this one-word decision for a small one. Fails open (keeps the tools). | `[harness] route` (on), `agent.router_model` |
+| Deliberation without tools | Turns on the model's own reasoning (`enable_thinking`) for answers given without tools; Apertus reasons well there but skips it when tools are offered. Text is streamed once final. | `agent.deliberate` (on in the Apertus preset) |
+| Reply-language guard | After a reasoned answer the model is asked, in two separate one-word requests, which language the user expects and which one the answer is in; on a mismatch it translates its answer (Apertus reasons in English and tends to answer in it). | with `deliberate` |
+| Grounding check | When the user asks about a text they gave, the router model judges (without seeing the answer) whether the question can be answered from it; if not, the answer is rewritten from the text only. Cuts invented answers (SQuAD 2.0 +4.8 / +9.8 for 8B / 70B). | `agent.ground` (on in the Apertus preset) |
+| Reasoning between tool calls | Steps after a tool result start inside the model's reasoning block (prefill), so it thinks over what it found before the next call. MuSiQue +5.4 (8B), +5.5 (70B). Needs a server that continues a prefilled message (vLLM). | `agent.reason_between_tools` (opt-in; on in the example hosted profiles) |
+| Model's own system prompt | For models trained with a fixed system prompt (Apertus), the harness keeps it and adds no instructions: any harness prompt measured worse. | preset `agent.default_system_prompt = false` |
 | Output grammar | For the `template`/`prompted` tool strategies, a GBNF grammar (llama.cpp) makes tool calls valid by construction: real JSON, only offered tool names, schema-typed arguments. Free text is untouched. | profile `grammar` (on) |
 | `research` tool | Searches 1-3 queries, reads the top pages in parallel, splits them into passages, ranks them (BM25 + reranker model) and returns the best few with numbered sources. A small model never has to read a raw web page. | `[tools.research]`, `[retrieval]` |
 | Verification | Before an answer is returned, the model checks its draft against the request and the tool results; real problems send it back for one revision. | `[harness] verify = "off" \| "auto" \| "always"` |
-| Planning | `update_plan` tool: the model writes a short task list for multi-step work; the harness shows it again after later tool results so it doesn't lose the thread. | `[harness] plan` |
+| Planning | `update_plan` tool: the model writes a short task list for multi-step work; the harness shows it again after later tool results so it doesn't lose the thread. | `[harness] plan` (off) |
 | Auto memory | Facts saved with `remember` (all of them when there are few) and relevant passages from your notes folders are attached to each user message, so the model doesn't need to remember to call `recall`. | `[harness] auto_memory`, `[retrieval] knowledge_dirs` |
 | Summarising context | When the context fills up, older turns are folded into a running summary instead of being dropped. Summaries are cached, so stateless API clients don't pay for them every turn. | `[harness] summarize` |
 | Per-model tuning | Every agent setting can be overridden per model, plus extra prompt instructions. | `[models.X] agent = { verify = "auto", system_prompt_extra = "..." }` |
-| Traces | Every run (input, messages, tool calls, timings, settings) is logged as JSONL, for debugging, comparisons and future fine-tuning data. | `[harness] traces`, `<data_dir>/traces/` |
+| Traces | Every run (input, messages, tool calls, timings, settings) is logged as JSONL, for debugging, comparisons and future fine-tuning data. A run that is cancelled or times out still writes its trace, with the partial text of the step in progress. | `[harness] traces`, `<data_dir>/traces/` |
 | Request dump | Every raw request body and streamed reply, appended as JSONL (to replay traffic against another server or backend). | env `LMH_DUMP_REQUESTS=path.jsonl` |
+| Schema hints | Some chat templates render tool schemas lossily (Apertus shows `integer` as `number` and drops ranges, formats, nested field descriptions and array-item enums). With schema hints on, those details are copied into the parameter descriptions of the rendered copy; grammars and validation keep the original schema. | profile `schema_hints` (off) |
+| Short argument errors | An invalid tool call gets back what was wrong (parameter, message, the value sent) and only that parameter's expected shape, not the whole JSON schema. | built in |
+| Output limits | `max_tokens` per request (profile `max_output_tokens`, 8192) and a streaming repetition guard: once the tail of a reply is one block repeated (e.g. a 40-char phrase x 30, a paragraph x 3), the stream is closed, the repeats are cut from the message and the step ends with `finish_reason = "repetition"` (streaming clients have already seen the repeated text). | profile `max_output_tokens`, `stop_repetition` |
 | Loop guards | A repeated identical call to a side-effect-free tool (calculator, research, web) is answered from the earlier result instead of re-run; after the same tool is called 3 steps in a row the model is told to batch the work or answer. The last step forces a text answer (the tools stay in the prompt). | built in; tools declare `pure=True` |
 | Python like a notebook | If the code ends with an expression, the `python` tool prints its value, so `len(s)` works without `print()`. | built in |
 
@@ -103,8 +112,9 @@ Results land in `<data_dir>/evals/`. Add cases in `harness/src/lmh/evals/cases.p
 
 The own cases are a **dev set** (we look at them while tuning). To check that a
 change generalises, run held-out samples of public benchmarks - GSM8K, MGSM
-(de/fr), IFEval and BFCL function calling, pinned revisions, seeded sampling -
-and compare paired runs (same items, same seeds):
+(de/fr), IFEval and BFCL function calling, plus opt-in multi-step suites (BFCL
+parallel calls, MuSiQue multi-hop QA over fixed documents), pinned revisions,
+seeded sampling - and compare paired runs (same items, same seeds):
 
 ```bash
 lmh eval bench                      # available benchmarks, cache status
@@ -113,6 +123,9 @@ lmh eval run -m apertus-8b --bench gsm8k:15 --bench ifeval:20 --bench bfcl:15 \
 lmh eval run ... --set thinking=true --label b
 lmh eval compare <a> <b>            # Wilson CIs, paired diff + bootstrap CI, McNemar p,
                                     # time / tokens / cache-hit rate
+lmh eval run ... --bench musique:300 --bench bfcl.parallel,parallel_multiple
+lmh eval run ... --vote 3           # majority vote over 3 samples per case
+lmh eval run ... -j 8               # 8 cases at once (llama-server -np 8)
 ```
 
 Details and the dev/held-out policy: [docs/evals.md](docs/evals.md).

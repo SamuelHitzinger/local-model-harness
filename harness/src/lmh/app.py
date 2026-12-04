@@ -42,8 +42,9 @@ def build_profile(name: str, data: dict[str, Any]) -> ModelProfile:
     preset = data.get("preset") or detect_preset(f"{name} {model_id}")
     base = dict(PRESETS.get(preset, {}))
     merged: dict[str, Any] = {**base, **data, "name": name, "model": model_id, "preset": preset}
-    if "sampling" in base and "sampling" in data:
-        merged["sampling"] = {**base["sampling"], **data["sampling"]}
+    for key in ("sampling", "agent"):
+        if key in base and key in data:
+            merged[key] = {**base[key], **data[key]}
     return ModelProfile.model_validate(merged)
 
 
@@ -198,6 +199,8 @@ class Harness:
             summarize=hs.summarize,
             verify=hs.verify,
             verify_rounds=hs.verify_rounds,
+            route=hs.route,
+            vote=hs.vote,
         )
         cfg = AgentConfig.from_dict(self.profile(model).agent, base)
         return AgentConfig.from_dict({k: v for k, v in overrides.items() if v is not None}, cfg)
@@ -211,15 +214,29 @@ class Harness:
         system_prompt: str | None = None,
         max_steps: int | None = None,
         source: str = "api",
+        fresh_client: bool = False,
         **overrides: Any,
     ) -> Agent:
-        """An agent for one run. ``overrides`` are AgentConfig fields (plan, verify, ...)."""
+        """An agent for one run. ``overrides`` are AgentConfig fields (plan, verify, ...).
+        ``fresh_client``: its own ModelClient, so runtime downgrades (grammar off after a
+        server rejection, ...) stay with this agent (eval cases run concurrently)."""
         registry = self.tools if tools is None else self.tools.subset(tools)
         config = self.agent_config(
             model, system_prompt=system_prompt, max_steps=max_steps, **overrides
         )
+        client = self.client(model)
+        if fresh_client:
+            client = ModelClient(client.profile, client.provider)
+        router = None
+        uses_router = config.route or config.ground
+        if uses_router and config.router_model and config.router_model != client.profile.name:
+            try:
+                router = self.client(config.router_model)
+            except LookupError:
+                log.warning("router model %r not found; the model routes itself",
+                            config.router_model)  # fmt: skip
         return Agent(
-            self.client(model),
+            client,
             registry,
             self.tool_context(approve),
             config,
@@ -227,6 +244,7 @@ class Harness:
             summary_cache=self.summary_cache,
             tracer=self.tracer,
             trace_meta={"source": source},
+            router=router,
         )
 
     def override_profile(self, name: str, updates: dict[str, Any]) -> ModelProfile:

@@ -18,6 +18,7 @@ from lmh.evals.bench.common import (
     sample,
 )
 from lmh.evals.runner import (
+    VOTE_SEED_STEP,
     CaseResult,
     Run,
     SuiteResult,
@@ -350,6 +351,22 @@ def test_paired_report():
     assert report["warnings"] == []
 
 
+def test_paired_report_held_out_row_excludes_dev():
+    a = SuiteResult("m", "a", "2026-01-01T00:00:00", {})
+    b = SuiteResult("m", "b", "2026-01-01T00:00:00", {})
+    for suite in ("gsm8k", "bfcl"):
+        for i in range(4):
+            a.results.append(_result(f"{suite}{i}", i < 2, suite=suite))
+            b.results.append(_result(f"{suite}{i}", i < 3, suite=suite))
+    for i in range(10):  # dev gets much worse: visible in "all", not in "held-out"
+        a.results.append(_result(f"own{i}", True))
+        b.results.append(_result(f"own{i}", False))
+    rows = {r["suite"]: r for r in paired_report(a, b, n_boot=200)["suites"]}
+    assert list(rows) == ["dev", "bfcl", "gsm8k", "held-out", "all"]
+    assert (rows["held-out"]["pairs"], rows["held-out"]["only_b"]) == (8, 2)
+    assert rows["held-out"]["diff"] > 0 > rows["all"]["diff"]
+
+
 def test_efficiency_handles_old_results():
     old = [_result("a", True), _result("b", False)]
     e = efficiency(old)
@@ -400,11 +417,13 @@ async def test_run_suite_seeds_stubs_order_and_telemetry(scripted, tmp_path):
     text = '<tool_call>{"name": "geo_distance", "arguments": {"origin": "NYC", ' \
            '"destination": "Boston", "unit": "km"}}</tool_call>'  # fmt: skip
     call = [RawDelta(content=text), RawDelta(finish_reason="stop", usage=usage)]
-    answer = [RawDelta(content="Done: 306 km."), RawDelta(finish_reason="stop", usage=usage)]
-    p = scripted([call, answer, call, answer])
+    # BFCL grades the first step's calls only, so the run stops there (one request).
+    p = scripted([call, call])
     h = Harness(
         Config(
-            harness=HarnessSettings(data_dir=tmp_path, workspace=tmp_path / "ws", traces=False),
+            harness=HarnessSettings(
+                data_dir=tmp_path, workspace=tmp_path / "ws", traces=False, route=False
+            ),
             providers={"fake": ProviderConfig(base_url="http://x/v1")},
             models={"m": {"model": "qwen3-8b"}},
         )
@@ -417,18 +436,19 @@ async def test_run_suite_seeds_stubs_order_and_telemetry(scripted, tmp_path):
             "function": [FN]}  # fmt: skip
     gold = [{"id": "simple_7", "ground_truth": [{"geo.distance": ANSWER}]}]
     cases = bfcl.build_cases("simple", [item], gold)
-    suite = await run_suite(h, "m", cases, repeat=2, seed=7, plan=False)
+    suite = await run_suite(h, "m", cases, repeat=2, seed=7)
     await h.aclose()
 
     assert [r.passed for r in suite.results] == [True, True]
     assert [(r.repeat, r.seed) for r in suite.results] == [(0, 7), (1, 8)]
-    assert [pl.get("seed") for pl in p.payloads] == [7, 7, 8, 8]
+    assert [pl.get("seed") for pl in p.payloads] == [7, 8]
     # Only the stub was offered, under its API-safe name.
     offered = json.dumps(p.payloads[0])
     assert "geo_distance" in offered and "calculator" not in offered
     r = suite.results[0]
     assert r.suite == "bfcl" and r.calls[0]["name"] == "geo_distance" and r.calls[0]["step"] == 1
-    assert (r.requests, r.prompt_tokens, r.cached_tokens, r.completion_tokens) == (2, 240, 200, 16)
+    assert (r.requests, r.prompt_tokens, r.cached_tokens, r.completion_tokens) == (1, 120, 100, 8)
+    assert r.steps == 1
     assert suite.settings["seed"] == 7 and suite.settings["shuffle"] is True
 
 
@@ -454,7 +474,9 @@ async def test_run_suite_runs_cases_concurrently_in_order(scripted, tmp_path):
 
     h = Harness(
         Config(
-            harness=HarnessSettings(data_dir=tmp_path, workspace=tmp_path / "ws", traces=False),
+            harness=HarnessSettings(
+                data_dir=tmp_path, workspace=tmp_path / "ws", traces=False, route=False
+            ),
             providers={"fake": ProviderConfig(base_url="http://x/v1")},
             models={"m": {"model": "qwen3-8b"}},
         )
@@ -470,3 +492,191 @@ async def test_run_suite_runs_cases_concurrently_in_order(scripted, tmp_path):
     await h.aclose()
     assert [r.case for r in suite.results] == [c.name for c in cases]
     assert all(r.passed for r in suite.results) and Slow.peak == 3
+
+
+async def test_run_suite_grades_the_verifier_draft(scripted, tmp_path):
+    from lmh.app import Harness
+    from lmh.config import Config, HarnessSettings, ProviderConfig
+    from lmh.evals import revision_effect
+    from lmh.evals.cases import Case
+
+    h = Harness(
+        Config(
+            harness=HarnessSettings(
+                data_dir=tmp_path, workspace=tmp_path / "ws", traces=False, route=False
+            ),
+            providers={"fake": ProviderConfig(base_url="http://x/v1")},
+            models={"m": {"model": "qwen3-8b"}},
+        )
+    )
+    await h.start(discover=False, mcp=False)
+    h.providers["fake"] = scripted(["41.", '{"problems": ["off by one"], "ok": false}', "42."])
+    h._clients.clear()
+    case = Case("c", "t", "6*7?", [("42", lambda r: "42" in r.answer)])
+    suite = await run_suite(h, "m", [case], plan=False, verify="always", verify_rounds=1)
+    await h.aclose()
+    r = suite.results[0]
+    assert r.passed and r.revised and r.draft == "41." and r.draft_passed is False
+    eff = revision_effect(suite.results)
+    assert (eff["fixed"], eff["broke"], eff["passed"], eff["passed_without"]) == (1, 0, 1, 0)
+    assert revision_effect([]) is None
+
+
+def test_vote_keys_and_majority():
+    from lmh.agent.vote import answer_key, final_number, majority
+
+    assert final_number("So 1,234,567 in total.") == 1234567
+    assert final_number("3,5 kg") == 3.5
+    assert final_number(r"\boxed{42}, not 7") == 42
+    assert final_number("no numbers") is None
+    assert answer_key("It costs $18.") == answer_key("The answer is 18") == "num:18"
+    assert answer_key("1000001") != answer_key("1000002")
+    assert answer_key("Total:\n2.5 kg") == "num:2.5"
+    # Prose that only mentions a number earlier is compared as text.
+    assert answer_key("Founded in 1998.\nIt grew fast.").startswith("text:")
+    assert answer_key("Hello  World!") == answer_key("hello world") == "text:hello world"
+    calls = [{"name": "f", "arguments": {"a": 1}}]
+    assert answer_key("", calls) == answer_key(" ", list(calls))
+    assert answer_key("") is None
+    assert majority(["a", "b", "b", None]) == 1
+    assert majority(["a", "b", "c"]) == 0  # no agreement: first run
+    assert majority([None, None]) == 0
+    assert majority(["a", "b", "b", "a"]) == 0  # tie: the earlier key
+    assert majority([None, "a", "b"]) == 1  # a failed sample 0 abstains
+    assert answer_key("Alice [1].") != answer_key("Bob [1].")  # citations aren't answers
+    assert final_number("0,125") == 0.125 and final_number(r"\boxed{1{,}000}") == 1000
+
+
+async def test_run_suite_votes(scripted, tmp_path):
+    from lmh.app import Harness
+    from lmh.config import Config, HarnessSettings, ProviderConfig
+    from lmh.evals import vote_effect
+    from lmh.evals.cases import Case
+    from lmh.providers.base import RawDelta
+
+    answers = {1: "It is 41.", 1 + VOTE_SEED_STEP: "So 42.", 1 + 2 * VOTE_SEED_STEP: "42"}
+
+    class BySeed(type(scripted([]))):
+        async def stream_chat(self, payload):
+            self.payloads.append(payload)
+            yield RawDelta(content=answers[payload["seed"]])
+            yield RawDelta(finish_reason="stop")
+
+    h = Harness(
+        Config(
+            harness=HarnessSettings(
+                data_dir=tmp_path, workspace=tmp_path / "ws", traces=False, route=False
+            ),
+            providers={"fake": ProviderConfig(base_url="http://x/v1")},
+            models={"m": {"model": "qwen3-8b"}},
+        )
+    )
+    await h.start(discover=False, mcp=False)
+    h.providers["fake"] = BySeed([])
+    h._clients.clear()
+    case = Case("c", "t", "6*7?", [("42", lambda r: "42" in r.answer)])
+    suite = await run_suite(h, "m", [case], plan=False, seed=1, case_vote=3, concurrency=2)
+    await h.aclose()
+    r = suite.results[0]
+    assert r.passed and r.answer == "So 42." and r.votes == [False, True, True]
+    assert r.vote_share == pytest.approx(2 / 3) and r.requests == 3
+    v = vote_effect(suite.results)
+    assert (v["voted"], v["first"], v["oracle"]) == (1, 0, 1)
+    assert suite.settings["vote"] == 3
+
+
+def test_bfcl_parallel_check_any_order_each_call_once():
+    gold = [{"geo.distance": {**ANSWER, "destination": ["Boston"]}},
+            {"geo.distance": {**ANSWER, "destination": ["Albany"]}}]  # fmt: skip
+    _, check = bfcl.parallel_check([FN], gold)
+
+    def run(*dests: str) -> Run:
+        calls = [{"name": "geo_distance", "step": 1,
+                  "arguments": {"origin": "NYC", "destination": d, "unit": "km"}}
+                 for d in dests]  # fmt: skip
+        return Run("", [], 0, 1, None, 0, 0, Path("."), Path("."), calls=calls)
+
+    assert check(run("Boston", "Albany")) and check(run("Albany", "Boston"))
+    assert not check(run("Boston", "Boston"))  # one call can't match two answers
+    assert not check(run("Boston")) and not check(run("Boston", "Albany", "Albany"))
+    # Order-independent matching: the first answer accepts both, the second one only.
+    loose = [{"geo.distance": {**ANSWER, "destination": ["Boston", "Albany"]}},
+             {"geo.distance": {**ANSWER, "destination": ["Boston"]}}]  # fmt: skip
+    _, check2 = bfcl.parallel_check([FN], loose)
+    assert check2(run("Boston", "Albany")) and check2(run("Albany", "Boston"))
+    made_up = run("Boston", "Albany")
+    made_up.calls.append({"name": "invented", "arguments": {}, "step": 1})
+    assert not check(made_up)
+    cases = bfcl.build_cases(
+        "parallel",
+        [{"id": "parallel_1", "question": [[{"role": "user", "content": "x"}]], "function": [FN]}],
+        [{"id": "parallel_1", "ground_truth": gold}],
+    )
+    assert cases[0].suite == "bfcl-parallel" and not cases[0].stop_after_calls
+    # Calls spread over steps count too (the harness is an agent loop).
+    spread = run("Boston", "Albany")
+    spread.calls[1]["step"] = 2
+    assert check(spread)
+
+
+async def test_musique_cases_search_and_grading(tmp_path):
+    import httpx
+
+    from lmh.evals.bench import musique
+    from lmh.tools.base import ToolContext
+
+    row = {
+        "id": "2hop__1_2", "question": "Who married the Green performer?", "answerable": True,
+        "answer": "Miquette Giraudy", "answer_aliases": ["M. Giraudy"],
+        "paragraphs": [
+            {"title": "Green (album)", "paragraph_text": "Green is an album by Steve Hillage."},
+            {"title": "Steve Hillage", "paragraph_text": "Hillage's partner is Miquette Giraudy."},
+            {"title": "Other", "paragraph_text": "Unrelated text about rivers."},
+        ],
+    }  # fmt: skip
+    (case,) = musique.build_cases([row, {**row, "id": "2hop__3", "answerable": False}])
+    assert case.category == "musique-2hop" and case.tools == [] and case.suite == "musique"
+    async with httpx.AsyncClient() as http:
+        ctx = ToolContext(workspace=tmp_path, data_dir=tmp_path, http=http)
+        out = await case.stub_tools[0].run({"query": "Steve Hillage partner"}, ctx)
+    assert out.startswith("[1] Steve Hillage")
+    _, check = case.checks[0]
+
+    def run(answer: str) -> Run:
+        return Run(answer, [], 0, 1, None, 0, 0, tmp_path, tmp_path)
+
+    assert check(run("It was Miquette Giraudy.")) and check(run("m giraudy"))
+    assert not check(run("Miquette")) and not check(run("Giraudy, " + "word " * 90))
+
+
+async def test_bfcl_plan_call_does_not_end_the_case(scripted, tmp_path):
+    from lmh.app import Harness
+    from lmh.config import Config, HarnessSettings, ProviderConfig
+    from lmh.providers.base import RawDelta
+
+    plan = '<tool_call>{"name": "update_plan", "arguments": {"steps": ' \
+           '[{"step": "call it", "status": "pending"}]}}</tool_call>'  # fmt: skip
+    text = '<tool_call>{"name": "geo_distance", "arguments": {"origin": "NYC", ' \
+           '"destination": "Boston", "unit": "km"}}</tool_call>'  # fmt: skip
+    p = scripted([[RawDelta(content=plan), RawDelta(finish_reason="stop")],
+                  [RawDelta(content=text), RawDelta(finish_reason="stop")]])  # fmt: skip
+    h = Harness(
+        Config(
+            harness=HarnessSettings(
+                data_dir=tmp_path, workspace=tmp_path / "ws", traces=False, route=False
+            ),
+            providers={"fake": ProviderConfig(base_url="http://x/v1")},
+            models={"m": {"model": "qwen3-8b"}},
+        )
+    )
+    await h.start(discover=False, mcp=False)
+    h.providers["fake"] = p
+    h._clients.clear()
+    item = {"id": "simple_7", "question": [[{"role": "user", "content": "NYC to Boston?"}]],
+            "function": [FN]}  # fmt: skip
+    gold = [{"id": "simple_7", "ground_truth": [{"geo.distance": ANSWER}]}]
+    suite = await run_suite(h, "m", bfcl.build_cases("simple", [item], gold))
+    await h.aclose()
+    r = suite.results[0]
+    assert r.passed and [c["name"] for c in r.calls] == ["update_plan", "geo_distance"]
+    assert r.requests == 2  # stopped after the stub call, not after the plan

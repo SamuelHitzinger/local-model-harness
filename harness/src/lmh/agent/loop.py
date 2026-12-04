@@ -23,7 +23,11 @@ from datetime import date
 from typing import Any, Literal
 
 from lmh.agent.context import ContextManager, SummaryCache, render_transcript
+from lmh.agent.ground import answer_not_in_text, with_note
+from lmh.agent.language import match_language
+from lmh.agent.route import needs_tools
 from lmh.agent.verify import REVISE_PROMPT, Verifier
+from lmh.agent.vote import VOTE_SEED_STEP, answer_key, majority
 from lmh.memory import MemoryStore
 from lmh.models.client import ModelClient
 from lmh.models.formatting import HARNESS
@@ -36,6 +40,7 @@ from lmh.protocol.events import (
     MemoryRecalled,
     PlanUpdated,
     StepStart,
+    TextDelta,
     ToolFinished,
     ToolStarted,
     TurnComplete,
@@ -51,22 +56,23 @@ from lmh.traces import TraceBuilder, TraceWriter
 
 log = logging.getLogger(__name__)
 
+# Deliberately short. Measured against the plain model (Apertus 8B, Dec 2026): asking
+# for concise answers and pushing tools for "exact computation" made it skip its own
+# step-by-step reasoning (GSM8K -9, IFEval -15 points vs no harness).
 BASE_PROMPT = """\
-You are a capable assistant running on a local open model. Today is {today}.
-- Keep answers concise and direct; think step by step when a problem needs it.
+You are a helpful assistant. Today is {today}.
 - Reply in the language of the user's message unless they ask for another one."""
 
 TOOL_GUIDE = {
     None: (
-        "- Use tools for anything that needs current information, exact computation, files "
-        "or verification. Prefer looking things up over guessing, and cite the sources you "
-        "relied on.\n"
-        "- Only call a tool that does what the task needs. If none fits, answer without "
-        "one (and say what you can't do).\n"
-        "- Call tools directly, with at most one short sentence before a call. Don't state "
-        "or guess a result before the tool has returned it.\n"
-        "- Base your answer on the tool results and copy numbers, names and quotes from "
-        "them exactly.\n"
+        "- Answer directly when you can: reason step by step in your reply for problems "
+        "and calculations, and write the answer yourself. Use a tool only when the task "
+        "needs something you can't do on your own: current or outside information, files, "
+        "or running code.\n"
+        "- If no tool fits the request, answer without one.\n"
+        "- Don't state or guess a result before the tool has returned it. Base your answer "
+        "on the tool results, copy numbers, names and quotes from them exactly, and cite "
+        "the sources you used.\n"
         "- If a tool returns an error, read it, fix your call and try again (or choose "
         "another approach).\n"
         "- When you have enough information, stop calling tools and give the final answer. "
@@ -131,6 +137,34 @@ class AgentConfig:
     # Check final answers: auto = only when tools were used this turn.
     verify: VerifyMode = "off"
     verify_rounds: int = 1
+    # Ask the model first whether the request needs tools at all; if not, answer without
+    # them, like the plain model (lmh.agent.route). Skipped once the conversation has
+    # used tools, since follow-ups ("same for Geneva") often need them again.
+    route: bool = False  # the [harness] setting (on by default) sets this
+    # Another model that makes the routing decision (one short request). None = the
+    # agent's own model. A larger model routes more reliably: Apertus 8B sent about a
+    # fifth of math word problems to its tools, the 70B none (BFCL relevance the same).
+    router_model: str | None = None
+    # Turn on the model's own reasoning (chat template enable_thinking) for answers given
+    # without tools. Apertus v1.5 deliberates well without tools but skips it with them.
+    deliberate: bool = False
+    # Reasoning with tools (opt-in, being measured). reason_with_tools: each step that
+    # offers tools starts inside the model's reasoning block (prefilled; needs a server
+    # that continues a final assistant message, e.g. vLLM). reason_over_results: after
+    # tools were used, the final answer is written again with reasoning on, tools off.
+    reason_with_tools: bool = False
+    # reason_between_tools: the same, but only for steps after a tool result (the first
+    # step decides on a call without reasoning; with it the 8B solved BFCL tasks itself
+    # instead of calling the function: -13 points).
+    reason_between_tools: bool = False
+    reason_over_results: bool = False
+    # Grounding check (lmh.agent.ground): when a tool-free answer is to a question about a
+    # text the user gave, the router model judges whether the text contains the answer;
+    # if not, the answer is written again with a note to answer only from the text.
+    ground: bool = False
+    # Majority vote (self-consistency) for answers given without tools: sample this many
+    # answers in parallel and keep the majority (lmh.agent.vote). 1 = off.
+    vote: int = 1
 
     @classmethod
     def from_dict(cls, data: dict[str, Any], base: AgentConfig | None = None) -> AgentConfig:
@@ -140,6 +174,25 @@ class AgentConfig:
             raise ValueError(f"unknown agent settings: {', '.join(sorted(unknown))}")
         current = {f.name: getattr(base or cls(), f.name) for f in fields(cls)}
         return cls(**{**current, **data})
+
+
+CONTEXT_MESSAGES = 3  # earlier user messages shown to the router and language check
+CONTEXT_CHARS = 600  # per earlier message
+
+
+def _language_context(history: list[Message], current: Message) -> str:
+    """The current request, preceded by the system prompt and the last few user messages
+    (a follow-up like "how many rows does it have?" or an earlier "always answer in
+    French" changes what the request needs)."""
+    earlier = [
+        m.content[:CONTEXT_CHARS]
+        for m in history
+        if m is not current and (m.role == "system" or (m.role == "user" and m.name != HARNESS))
+    ][-CONTEXT_MESSAGES:]
+    if not earlier:
+        return current.content
+    shown = "\n\n".join(f"[earlier message]\n{t}" for t in earlier)
+    return f"{shown}\n\n[current message]\n{current.content}"
 
 
 class Agent:
@@ -154,8 +207,10 @@ class Agent:
         summary_cache: SummaryCache | None = None,
         tracer: TraceWriter | None = None,
         trace_meta: dict[str, Any] | None = None,
+        router: ModelClient | None = None,
     ) -> None:
         self.client = client
+        self.router = router or client
         self.tools = tools
         self.ctx = ctx
         self.config = config or AgentConfig()
@@ -169,6 +224,7 @@ class Agent:
         self.tracer = tracer
         self.trace_meta = trace_meta or {}
         self._usage = Usage()
+        self._think: bool | None = None
 
     # -- prompt --------------------------------------------------------------
 
@@ -187,8 +243,14 @@ class Agent:
             parts.append(self.config.system_prompt_extra)
         return "\n".join(parts)
 
+    def _seed(self, sampling: Sampling | None) -> int | None:
+        if sampling is not None and sampling.seed is not None:
+            return sampling.seed
+        return self.client.profile.sampling.seed
+
     def tool_registry(self, use_tools: bool) -> ToolRegistry:
-        if not use_tools or not len(self.tools):
+        off = self.client.profile.tool_mode == "off"
+        if not use_tools or not len(self.tools) or off:
             return ToolRegistry()
         if self.config.plan and "update_plan" not in self.tools:
             reg = self.tools.subset(list(self.tools.names()))
@@ -267,6 +329,36 @@ class Agent:
             )
             history = [sent_user if m is current_user else m for m in history]
 
+        if (
+            cfg.route
+            and specs
+            and current_user is not None
+            and not any(m.role == "tool" for m in history)
+        ):
+            seed = self._seed(sampling)
+            use, usage = await needs_tools(
+                self.router, _language_context(history, sent_user or current_user), specs, seed
+            )
+            self._usage = self._usage + usage
+            if not use:
+                registry = ToolRegistry()
+                specs = []
+                system = self.system_prompt([])
+                tools_overhead = 0
+
+        # Reasoning only where it helps: answers without tools (see AgentConfig.deliberate).
+        deliberate = cfg.deliberate and self.client.profile.thinking is not False
+        can_think = self.client.profile.thinking is not False
+        self._think = True if deliberate and not specs else None
+        # The answer may still be replaced (vote winner, translation, retry after an empty
+        # deliberation): then answer text is streamed only once it is final.
+        polish = cfg.verify != "always" and (
+            cfg.vote > 1
+            or bool(self._think)
+            or cfg.reason_over_results
+            or (cfg.ground and not specs)
+        )
+
         tools_used = False
         seen_calls: dict[str, int] = {}  # pure tool call key -> step it ran in
         streak: tuple[str, int] = ("", 0)  # (tool name, consecutive steps using only it)
@@ -294,17 +386,34 @@ class Agent:
                 messages = [*messages, nudge]
 
             done: Done | None = None
+            prefill = (
+                bool(specs)
+                and can_think
+                and (cfg.reason_with_tools or (cfg.reason_between_tools and tools_used))
+            )
             try:
-                async for ev in self.client.stream(
-                    messages,
-                    system=system,
-                    tools=specs,
-                    sampling=sampling,
-                    allow_calls=not last_step,
-                ):
-                    if isinstance(ev, Done):
-                        done = ev
-                    yield ev
+                for prefilled in (True, False) if prefill else (False,):
+                    async for ev in self.client.stream(
+                        messages,
+                        system=system,
+                        tools=specs,
+                        sampling=sampling,
+                        allow_calls=not last_step,
+                        thinking=self._think,
+                        prefill_reasoning=prefilled,
+                    ):
+                        if isinstance(ev, Done):
+                            done = ev
+                        if polish and isinstance(ev, TextDelta):
+                            continue
+                        yield ev
+                    assert done is not None
+                    if not prefilled or done.message.content.strip() or done.message.tool_calls:
+                        break
+                    # The reasoning never closed (output budget): no answer, no call. Take
+                    # the step again the usual way, without reasoning.
+                    log.info("prefilled reasoning gave no answer or call; retrying without")
+                    self._usage = self._usage + done.usage
             except ProviderError as e:
                 if draft is None:
                     yield ErrorEvent(message=str(e))
@@ -387,6 +496,63 @@ class Agent:
                         max_steps = max(max_steps, step + 3)
                         continue
 
+            if polish and self._think and not reply.content.strip() and not tools_used:
+                # The reasoning used up the output budget (or never closed): answer again
+                # without it rather than return nothing.
+                log.info("deliberation gave no answer; answering without it")
+                self._think = None
+                reply = await self._answer_without_tools(messages, system, sampling, thinking=False)
+                new[-1] = reply
+
+            if (
+                polish
+                and cfg.reason_over_results
+                and can_think
+                and tools_used
+                and reply.content.strip()
+            ):
+                # Think the answer over with the tool results in view (tools off: Apertus
+                # only reasons without them).
+                again = await self._answer_without_tools(messages, system, sampling, thinking=True)
+                if again.content.strip():
+                    reply = again
+                    new[-1] = reply
+                    self._think = True  # a reasoned answer: check its language below
+
+            if polish and cfg.vote > 1 and not tools_used and reply.content.strip():
+                reply = await self._vote(reply, messages, system, specs, sampling, cfg.vote)
+                new[-1] = reply
+            if (
+                polish
+                and cfg.ground
+                and not tools_used
+                and current_user is not None
+                and reply.content.strip()
+            ):
+                seed = self._seed(sampling)
+                request = current_user.content  # the user's own words, no recalled memories
+                doubt, usage = await answer_not_in_text(self.router, request, seed)
+                self._usage = self._usage + usage
+                if doubt:
+                    log.info("grounding check: the text may not hold the answer; answering again")
+                    again = await self._answer_without_tools(
+                        with_note(messages), system, sampling, thinking=self._think
+                    )
+                    if again.content.strip():
+                        reply = again
+                        new[-1] = reply
+
+            if polish and self._think and current_user is not None and reply.content.strip():
+                seed = self._seed(sampling)
+                request = _language_context(history, sent_user or current_user)
+                text, usage = await match_language(self.client, request, reply.content, seed)
+                self._usage = self._usage + usage
+                if text != reply.content:
+                    reply = reply.model_copy(update={"content": text})
+                    new[-1] = reply
+            if polish and reply.content:
+                yield TextDelta(text=reply.content)
+
             yield TurnComplete(
                 message=reply,
                 new_messages=[m for i, m in enumerate(new) if i not in hidden],
@@ -395,6 +561,53 @@ class Agent:
                 user_message=sent_user if sent_user is not current_user else None,
             )
             return
+
+    async def _vote(
+        self,
+        first: Message,
+        messages: list[Message],
+        system: str | None,
+        specs: list[Any],
+        sampling: Sampling | None,
+        n: int,
+    ) -> Message:
+        """Sample ``n - 1`` more answers to the same request (same prompt, so the server's
+        prompt cache applies; tool calls disallowed) and return the majority answer. The
+        first answer was already streamed; the majority replaces it in the turn result."""
+        base = sampling or Sampling()
+        base_seed = self._seed(base)
+
+        async def one(i: int) -> Message | None:
+            seed = None if base_seed is None else base_seed + i * VOTE_SEED_STEP
+            done = None
+            try:
+                async for ev in self.client.stream(
+                    messages,
+                    system=system,
+                    tools=specs,
+                    sampling=base.model_copy(update={"seed": seed}),
+                    allow_calls=False,
+                    thinking=self._think,
+                ):
+                    if isinstance(ev, Done):
+                        done = ev
+            except ProviderError as e:
+                log.warning("vote sample failed: %s", e)
+                return None
+            if done is None:
+                return None
+            self._usage = self._usage + done.usage
+            return done.message
+
+        others = await asyncio.gather(*(one(i) for i in range(1, n)))
+        # A sample that still produced tool calls (servers may ignore tool_choice) can't
+        # be kept: its calls would never run.
+        candidates = [first, *(m for m in others if m is not None and not m.tool_calls)]
+        keys = [answer_key(m.content) if m.content.strip() else None for m in candidates]
+        win = majority(keys)
+        if win:
+            log.info("vote: kept answer %d of %d (key %s)", win, len(candidates), keys[win])
+        return candidates[win]
 
     def _step_notes(self, registry: ToolRegistry, streak: tuple[str, int]) -> str:
         """Hints appended to this step's last tool result (plan reminder, churn hint)."""
@@ -410,11 +623,17 @@ class Agent:
         return "\n\n".join(notes)
 
     async def _answer_without_tools(
-        self, messages: list[Message], system: str | None, sampling: Sampling | None
+        self,
+        messages: list[Message],
+        system: str | None,
+        sampling: Sampling | None,
+        thinking: bool | None = None,
     ) -> Message:
         done = None
         try:
-            async for ev in self.client.stream(messages, system=system, sampling=sampling):
+            async for ev in self.client.stream(
+                messages, system=system, sampling=sampling, thinking=thinking
+            ):
                 if isinstance(ev, Done):
                     done = ev
         except ProviderError as e:

@@ -47,11 +47,13 @@ class HarnessSettings(BaseModel):
     # Record every agent run to <data_dir>/traces/YYYY-MM-DD.jsonl.
     traces: bool = True
     # Agent features (each can be overridden per model: [models.X] agent = {...}).
-    plan: bool = True  # update_plan tool + plan reminders
+    plan: bool = False  # update_plan tool + plan reminders (opt-in: no gain measured)
     auto_memory: bool = True  # attach relevant memories/notes to user messages
     summarize: bool = True  # summarise old turns when the context fills up
     verify: Literal["off", "auto", "always"] = "off"  # check answers before returning
     verify_rounds: int = 1
+    route: bool = True  # ask first whether a request needs tools; if not, answer without
+    vote: int = 1  # majority vote over N answers for tool-free answers (1 = off)
 
 
 class RetrievalConfig(BaseModel):

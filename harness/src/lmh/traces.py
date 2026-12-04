@@ -33,6 +33,9 @@ class TraceWriter:
             pass  # tracing must never break a run
 
 
+MAX_PARTIAL = 20_000  # chars of a stopped step kept in its trace
+
+
 class TraceBuilder:
     def __init__(self, history: list[Message], meta: dict[str, Any]) -> None:
         self.t0 = time.monotonic()
@@ -45,10 +48,18 @@ class TraceBuilder:
             "notices": [],
         }
         self._tool_t: dict[str, float] = {}
+        # The step in progress, kept for runs that never complete (timeout, cancel).
+        self._step = 0
+        self._partial: dict[str, list[str]] = {"text": [], "reasoning": []}
 
     def observe(self, ev: AgentEvent) -> None:
         r = self.record
-        if ev.type == "tool_end":
+        if ev.type == "step":
+            self._step = ev.step
+            self._partial = {"text": [], "reasoning": []}
+        elif ev.type in ("text", "reasoning"):
+            self._partial[ev.type].append(ev.text)
+        elif ev.type == "tool_end":
             r["tools"].append(
                 {
                     "name": ev.call.name,
@@ -71,4 +82,10 @@ class TraceBuilder:
     def finish(self) -> dict[str, Any]:
         self.record["duration_s"] = round(time.monotonic() - self.t0, 3)
         self.record.setdefault("answer", None)
+        if "output" not in self.record:  # stopped mid-turn: keep what was generated
+            self.record.setdefault("error", "incomplete (cancelled or timed out)")
+            self.record["partial"] = {
+                "step": self._step,
+                **{k: "".join(v)[-MAX_PARTIAL:] for k, v in self._partial.items()},
+            }
         return self.record

@@ -5,7 +5,10 @@
   revision ``61fc0608``. License: Apache-2.0.
 * Subsets: ``simple`` (400 items, one function offered), ``multiple`` (200, 2-4
   functions offered, one is right), ``irrelevance`` (240, none of the offered
-  functions fits the request). ``bfcl:60`` draws 20 from each.
+  functions fits the request). ``bfcl:60`` draws 20 from each. Opt-in (not in the
+  default set, so older results stay comparable): ``parallel`` (200, one function,
+  several calls in one turn) and ``parallel_multiple`` (200, several functions,
+  several calls), e.g. ``--bench bfcl.parallel,parallel_multiple``.
 * Setup: the item's functions become *stub tools* for that case only (no harness
   tools). Names are made API-safe the way BFCL does for OpenAI-style models
   (``math.factorial`` -> ``math_factorial``) and parameter types are converted to
@@ -17,7 +20,12 @@
   function, with every required parameter, no unknown parameter, every value in
   the allowed list (strings compared after BFCL's ``standardize_string``; ints
   accepted for floats; lists and dicts compared element-wise), and optional
-  parameters may be omitted only where the answer lists ``""``. Irrelevance:
+  parameters may be omitted only where the answer lists ``""``. Parallel subsets
+  (BFCL's ``parallel_function_checker_no_order``): exactly as many calls as the
+  answer has, each matching a different expected call, in any order. Unlike BFCL,
+  the calls may be spread over several steps of the turn (the harness is an agent
+  loop; models such as Apertus make one call per step), so these cases run until
+  the final answer and every stub call of the turn counts. Irrelevance:
   passes iff no stub was called at all. The harness's own ``update_plan`` calls
   are ignored.
 * Pitfalls: arguments are graded as the model emitted them (before the harness
@@ -46,7 +54,8 @@ NAME = "bfcl"
 DATASET = "gorilla-llm/Berkeley-Function-Calling-Leaderboard"
 REVISION = "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda"
 LICENSE = "Apache-2.0"
-SUBSETS: tuple[str, ...] = ("simple", "multiple", "irrelevance")
+SUBSETS: tuple[str, ...] = ("simple", "multiple", "irrelevance")  # the default set
+OPTIONAL_SUBSETS: tuple[str, ...] = ("parallel", "parallel_multiple")
 HARNESS_TOOLS = {"update_plan"}
 
 # BFCL's GORILLA_TO_OPENAPI (Python-relevant part).
@@ -269,6 +278,56 @@ def ast_check(
     return (f"calls {want['name']} correctly", fn)
 
 
+def parallel_check(functions: list[dict[str, Any]], ground_truth: list[dict[str, Any]]) -> Check:
+    """All expected calls in one step, in any order, each matched by a different call."""
+    by_name = {f["name"]: f for f in functions}
+    by_safe = {safe_name(f["name"]): f for f in functions}
+    expected = []
+    for entry in ground_truth:
+        (name, allowed), *_ = entry.items()
+        if name not in by_name:
+            raise BenchError(f"bfcl: answer names unknown function {name!r}")
+        expected.append((by_name[name], allowed))
+
+    def fn(run: Run) -> bool:
+        calls = [c for c in run.calls if c.get("name") not in HARNESS_TOOLS]
+        if len(calls) != len(expected):  # made-up or extra calls fail too
+            return False
+        fits = [
+            [
+                j
+                for j, c in enumerate(calls)
+                if not c.get("parse_error")
+                and by_safe.get(c["name"]) is want
+                and isinstance(c.get("arguments"), dict)
+                and check_call(want, c["arguments"], allowed) is None
+            ]
+            for want, allowed in expected
+        ]
+        return _perfect_matching(fits, len(calls))
+
+    names = sorted({f["name"] for f, _ in expected})
+    return (f"makes {len(expected)} correct calls to {', '.join(names)}", fn)
+
+
+def _perfect_matching(fits: list[list[int]], n: int) -> bool:
+    """Can every expected call get its own emitted call? (Kuhn's augmenting paths;
+    a greedy pass depends on the order of the calls.)"""
+    owner: list[int | None] = [None] * n
+
+    def assign(i: int, seen: set[int]) -> bool:
+        for j in fits[i]:
+            if j in seen:
+                continue
+            seen.add(j)
+            if owner[j] is None or assign(owner[j], seen):  # type: ignore[arg-type]
+                owner[j] = i
+                return True
+        return False
+
+    return all(assign(i, set()) for i in range(len(fits)))
+
+
 def no_call_check() -> Check:
     """Irrelevance: any function call (offered or made up) fails, as in BFCL."""
     return (
@@ -320,7 +379,10 @@ def build_cases(
         else:
             if item["id"] not in gold:
                 raise BenchError(f"bfcl {subset}: no possible answer for {item['id']}")
-            check = ast_check(functions, gold[item["id"]], subset)
+            if subset in OPTIONAL_SUBSETS:
+                check = parallel_check(functions, gold[item["id"]])
+            else:
+                check = ast_check(functions, gold[item["id"]], subset)
         cases.append(
             BenchCase(
                 name=f"{NAME}/{item['id']}",
@@ -328,9 +390,18 @@ def build_cases(
                 prompt=turns[0][0]["content"],
                 checks=[check],
                 tools=[],
-                max_steps=4,
+                max_steps=4 if subset not in OPTIONAL_SUBSETS else 3 + len(gold[item["id"]]),
+                # The harness as deployed: its planning tool stays (plan calls are not
+                # graded; on irrelevance items Apertus uses it to step back instead of
+                # calling a wrong function: 21.7% vs 2.1% without it). Verify off: the
+                # stubs only answer "ok", nothing to check against. The run stops after
+                # the first step with calls to the item's functions (parallel subsets:
+                # every call of the turn is graded).
+                agent={"verify": "off"},
+                stop_after_calls=subset not in OPTIONAL_SUBSETS,
                 tags=["bench", NAME, subset],
-                suite=NAME,
+                # Own suite: the default "bfcl" row stays comparable with older runs.
+                suite=f"{NAME}-parallel" if subset in OPTIONAL_SUBSETS else NAME,
                 item_id=item["id"],
                 stub_tools=[StubTool(copy.deepcopy(f)) for f in functions],
             )
@@ -347,8 +418,9 @@ def load(
     offline: bool = False,
 ) -> BenchLoad:
     chosen_subsets = subsets or list(SUBSETS)
-    if unknown := set(chosen_subsets) - set(SUBSETS):
-        raise BenchError(f"bfcl: unsupported subset(s) {sorted(unknown)}; have {SUBSETS}")
+    known = SUBSETS + OPTIONAL_SUBSETS
+    if unknown := set(chosen_subsets) - set(known):
+        raise BenchError(f"bfcl: unsupported subset(s) {sorted(unknown)}; have {known}")
     cases: list[BenchCase] = []
     for subset in chosen_subsets:
         items_path, answers_path = fetch(data_dir, subset, offline=offline)
